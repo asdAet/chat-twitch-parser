@@ -2,11 +2,36 @@ from __future__ import annotations
 
 import os
 import random
+import json
+import os
+import copy
 from dataclasses import dataclass
 
 # Задайте здесь свои значения, если не хотите передавать через CLI или .env
 DEFAULT_NICKNAME = "your_nickname"
 DEFAULT_CHANNEL = "channel_name"
+DEFAULT_CONFIG_PATH = "app_config.json"
+DEFAULT_CONFIG = {
+    "twitch": {
+        "nickname": DEFAULT_NICKNAME,
+        "channel": DEFAULT_CHANNEL,
+        "token": "",
+        "irc_host": "irc.chat.twitch.tv",
+        "irc_port": 6697,
+        "use_ssl": True,
+    },
+    "ui": {
+        "filters": {
+            "name_query": "",
+            "name_list": [],
+            "only_owner": False,
+            "only_mod": False,
+            "only_vip": False,
+            "only_sub": False,
+            "hide_bots": False,
+        }
+    },
+}
 
 
 def _anonymous_nick() -> str:
@@ -45,7 +70,7 @@ def build_settings(
         if not nickname or not nickname.lower().startswith("justinfan"):
             nickname = _anonymous_nick()
 
-    channel = channel or _env("TWITCH_CHANNEL") or DEFAULT_CHANNEL or nickname or ""
+    # channel = channel or _env("TWITCH_CHANNEL") or DEFAULT_CHANNEL or nickname
     if channel in {"", "channel_name"}:
         channel = nickname
     irc_host = irc_host or _env("TWITCH_IRC_HOST") or "irc.chat.twitch.tv"
@@ -68,3 +93,40 @@ def build_settings(
         irc_port=irc_port,
         use_ssl=use_ssl,
     )
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    result = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(result.get(k), dict):
+            result[k] = _deep_merge(result[k], v)
+        else:
+            result[k] = v
+    return result
+
+
+class AppConfigStore:
+    """Simple JSON-backed config store with defaults."""
+
+    def __init__(self, path: str = DEFAULT_CONFIG_PATH) -> None:
+        self.path = path
+        self.config: dict = {}
+        self.load()
+
+    def load(self) -> dict:
+        data = {}
+        if os.path.exists(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        self.config = _deep_merge(DEFAULT_CONFIG, data)
+        return self.config
+
+    def save(self, config: dict | None = None) -> None:
+        if config is not None:
+            self.config = _deep_merge(DEFAULT_CONFIG, config)
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(self.config, f, ensure_ascii=False, indent=2)

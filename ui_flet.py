@@ -5,11 +5,18 @@ from datetime import datetime
 
 import flet as ft
 
-from config import Settings
+from config import Settings, AppConfigStore
 from twitch_manager import TwitchClientManager
+from telegram_manager import TelegramManager
+from telegram_relay import TelegramRelay
 
 
-def run_flet_app(manager: TwitchClientManager) -> None:
+def run_flet_app(
+    manager: TwitchClientManager,
+    tg_manager: TelegramManager,
+    relay: TelegramRelay,
+    config_store: AppConfigStore,
+) -> None:
     """Start Flet UI. Blocks until window/tab is closed."""
 
     def app(page: ft.Page) -> None:
@@ -32,8 +39,10 @@ def run_flet_app(manager: TwitchClientManager) -> None:
         )
 
         page.title = f"Twitch чат #{initial.channel}"
-        page.window_width = 1180
-        page.window_height = 800
+        page.window.width = 1180
+        page.window.height = 920
+        page.update()
+        
         page.horizontal_alignment = "stretch"
         page.vertical_alignment = "stretch"
         page.padding = 16
@@ -46,6 +55,7 @@ def run_flet_app(manager: TwitchClientManager) -> None:
 
         chat_list = ft.ListView(expand=1, spacing=8, auto_scroll=True)
         console_list = ft.ListView(expand=1, spacing=6, auto_scroll=True)
+        console_texts: list[str] = []
         messages: list[dict] = []
         auto_scroll_switch = ft.Switch(
             value=True,
@@ -140,12 +150,153 @@ def run_flet_app(manager: TwitchClientManager) -> None:
         )
 
         # Filters tab
-        filter_name = ft.TextField(label="Фильтр по нику", dense=True, on_change=lambda e: render_messages())
-        only_mod = ft.Checkbox(label="Моды", value=False, on_change=lambda e: render_messages())
-        only_owner = ft.Checkbox(label="Владелец", value=False, on_change=lambda e: render_messages())
-        only_vip = ft.Checkbox(label="VIP", value=False, on_change=lambda e: render_messages())
-        only_sub = ft.Checkbox(label="Сабы", value=False, on_change=lambda e: render_messages())
-        hide_bots = ft.Checkbox(label="Скрыть ботов", value=False, on_change=lambda e: render_messages())
+        alive = True
+        cfg_filters = (config_store.config.get("ui", {}) or {}).get("filters", {})
+
+        nick_list: list[str] = cfg_filters.get("name_list", [])
+        nick_input = ft.TextField(label="Ник для списка", dense=True)
+        nick_list_view = ft.ListView(spacing=4, auto_scroll=True, expand=True)
+
+        def passes_filters(msg: dict) -> bool:
+            name_query = filter_name.value.strip().lower() if "filter_name" in locals() else ""
+            if name_query:
+                display = (msg.get("display") or msg.get("user", "")).lower()
+                if name_query not in display:
+                    return False
+
+            names_lower = [n.lower() for n in nick_list]
+            if names_lower:
+                display = (msg.get("display") or msg.get("user", "")).lower()
+                if display not in names_lower:
+                    return False
+
+            role_flags = []
+            if "only_owner" in locals() and only_owner.value:
+                role_flags.append(bool(msg.get("is_owner")))
+            if "only_mod" in locals() and only_mod.value:
+                role_flags.append(bool(msg.get("is_mod") or msg.get("is_owner")))
+            if "only_vip" in locals() and only_vip.value:
+                role_flags.append(bool(msg.get("is_vip")))
+            if "only_sub" in locals() and only_sub.value:
+                role_flags.append(bool(msg.get("is_sub")))
+
+            if role_flags and not any(role_flags):
+                return False
+
+            if "hide_bots" in locals() and hide_bots.value:
+                uname = (msg.get("user") or "").lower()
+                if "bot" in uname or uname.endswith("bot"):
+                    return False
+            return True
+
+        def render_messages() -> None:
+            if not alive:
+                return
+            filtered = [_chat_row(m, page) for m in messages if passes_filters(m)]
+            chat_list.controls = filtered
+            page.update()
+
+        def refresh_nick_list() -> None:
+            rows: list[ft.Control] = []
+            for name in nick_list:
+                rows.append(
+                    ft.Container(
+                        bgcolor="#111827",
+                        border_radius=8,
+                        padding=6,
+                        content=ft.Row(
+                            [
+                                ft.Text(name, color=gray_text),
+                                ft.IconButton(
+                                    icon="close",
+                                    icon_size=16,
+                                    tooltip="Удалить",
+                                    on_click=lambda e, n=name: remove_nick(n),
+                                ),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        ),
+                    )
+                )
+            nick_list_view.controls = rows
+            page.update()
+
+        def add_nick(_=None) -> None:
+            name = (nick_input.value or "").strip()
+            if not name:
+                return
+            lower = [n.lower() for n in nick_list]
+            if name.lower() in lower:
+                nick_input.value = ""
+                page.update()
+                return
+            nick_list.append(name)
+            nick_input.value = ""
+            refresh_nick_list()
+            push_filters()
+
+        def remove_nick(name: str) -> None:
+            try:
+                nick_list.remove(name)
+            except ValueError:
+                return
+            refresh_nick_list()
+            push_filters()
+
+        def _toggle_all_send(value: bool) -> None:
+            try:
+                for acc in tg_manager.list_accounts():
+                    tg_manager.update_account(acc.phone, send_enabled=value)
+                show_snack(f"Отправка {'вкл' if value else 'выкл'} для всех")
+            except Exception as exc:  # pragma: no cover
+                show_snack(str(exc), color="#ef4444")
+            refresh_accounts()
+
+        def _toggle_all_plain(value: bool) -> None:
+            try:
+                for acc in tg_manager.list_accounts():
+                    tg_manager.update_account(acc.phone, send_plain=value)
+                show_snack(f"Чистый текст {'вкл' if value else 'выкл'} для всех")
+            except Exception as exc:  # pragma: no cover
+                show_snack(str(exc), color="#ef4444")
+            refresh_accounts()
+
+        def push_filters() -> None:
+            filters_payload = {
+                "name_query": filter_name.value.strip(),
+                "name_list": [n.lower() for n in nick_list],
+                "only_owner": only_owner.value,
+                "only_mod": only_mod.value,
+                "only_vip": only_vip.value,
+                "only_sub": only_sub.value,
+                "hide_bots": hide_bots.value,
+            }
+            relay.update_filters(filters_payload)
+            config_store.config.setdefault("ui", {}).setdefault("filters", {}).update(filters_payload)
+            config_store.save()
+            render_messages()
+
+        filter_name = ft.TextField(
+            label="Фильтр по нику (строка)",
+            dense=True,
+            value=cfg_filters.get("name_query", ""),
+            on_change=lambda e: push_filters(),
+        )
+        only_mod = ft.Checkbox(
+            label="Моды", value=cfg_filters.get("only_mod", False), on_change=lambda e: push_filters()
+        )
+        only_owner = ft.Checkbox(
+            label="Владелец", value=cfg_filters.get("only_owner", False), on_change=lambda e: push_filters()
+        )
+        only_vip = ft.Checkbox(
+            label="VIP", value=cfg_filters.get("only_vip", False), on_change=lambda e: push_filters()
+        )
+        only_sub = ft.Checkbox(
+            label="Сабы", value=cfg_filters.get("only_sub", False), on_change=lambda e: push_filters()
+        )
+        hide_bots = ft.Checkbox(
+            label="Скрыть ботов", value=cfg_filters.get("hide_bots", False), on_change=lambda e: push_filters()
+        )
 
         def reset_filters(_=None) -> None:
             filter_name.value = ""
@@ -154,7 +305,11 @@ def run_flet_app(manager: TwitchClientManager) -> None:
             only_vip.value = False
             only_sub.value = False
             hide_bots.value = False
-            render_messages()
+            push_filters()
+
+        refresh_nick_list()
+        # Push initial filters to relay
+        push_filters()
 
         filters_tab = ft.Tab(
             text="Фильтры",
@@ -168,6 +323,26 @@ def run_flet_app(manager: TwitchClientManager) -> None:
                     [
                         ft.Text("Фильтрация сообщений", size=18, weight=ft.FontWeight.W_700, color=gray_text),
                         filter_name,
+                        ft.Row(
+                            [
+                                nick_input,
+                                ft.ElevatedButton(
+                                    text="Добавить ник",
+                                    icon="add",
+                                    on_click=add_nick,
+                                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+                                ),
+                            ],
+                            spacing=10,
+                        ),
+                        ft.Container(
+                            height=160,
+                            bgcolor="#0f131b",
+                            border_radius=12,
+                            border=ft.border.all(1, gray_border),
+                            padding=8,
+                            content=nick_list_view,
+                        ),
                         ft.Row([only_mod, only_owner, only_vip, only_sub, hide_bots], spacing=12),
                         ft.Row(
                             [
@@ -204,10 +379,11 @@ def run_flet_app(manager: TwitchClientManager) -> None:
                         ft.Row(
                             [
                                 ft.ElevatedButton(
-                                    text="Переподключить",
+                                    text="Подключить / Переподключить",
                                     icon="sync",
                                     on_click=lambda _: _apply_settings(
                                         manager,
+                                        config_store,
                                         nick_field,
                                         channel_field,
                                         token_field,
@@ -219,7 +395,13 @@ def run_flet_app(manager: TwitchClientManager) -> None:
                                     ),
                                     style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
                                 ),
-                                ft.Text("Задайте параметры и нажмите «Переподключить».", color=gray_muted),
+                                ft.ElevatedButton(
+                                    text="Отключиться",
+                                    icon="power_settings_new",
+                                    on_click=lambda _: _disconnect(manager, console_list, page),
+                                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+                                ),
+                                ft.Text("Задайте параметры и нажмите «Подключить».", color=gray_muted),
                             ],
                             spacing=12,
                         ),
@@ -239,7 +421,17 @@ def run_flet_app(manager: TwitchClientManager) -> None:
                 border=ft.border.all(1, gray_border),
                 content=ft.Column(
                     [
-                        ft.Text("Логи / статус", size=18, weight=ft.FontWeight.W_700, color=gray_text),
+                        ft.Row(
+                            [
+                                ft.Text("Логи / статус", size=18, weight=ft.FontWeight.W_700, color=gray_text, expand=1),
+                                ft.TextButton(
+                                    text="Копировать все",
+                                    on_click=lambda _: _copy_console(console_texts, page),
+                                    icon="content_copy",
+                                ),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        ),
                         console_list,
                     ],
                     spacing=12,
@@ -255,6 +447,10 @@ def run_flet_app(manager: TwitchClientManager) -> None:
             indicator_color=accent,
         )
 
+        telegram_tab = _telegram_tab(page, tg_manager, gray_panel, gray_border, gray_text, gray_muted)
+
+        tabs.tabs.insert(2, telegram_tab)
+
         layout = ft.Column([header, tabs], spacing=14, expand=True)
 
         page.add(layout)
@@ -262,35 +458,8 @@ def run_flet_app(manager: TwitchClientManager) -> None:
 
         msg_queue = manager.bus.subscribe()
         pump_task = None
-        alive = True
         max_messages = 400
         max_console = 500
-
-        def passes_filters(msg: dict) -> bool:
-            name_query = filter_name.value.strip().lower()
-            if name_query:
-                display = (msg.get("display") or msg.get("user", "")).lower()
-                if name_query not in display:
-                    return False
-            if only_owner.value and not msg.get("is_owner"):
-                return False
-            if only_mod.value and not (msg.get("is_mod") or msg.get("is_owner")):
-                return False
-            if only_vip.value and not msg.get("is_vip"):
-                return False
-            if only_sub.value and not msg.get("is_sub"):
-                return False
-            if hide_bots.value:
-                uname = (msg.get("user") or "").lower()
-                if "bot" in uname or uname.endswith("bot"):
-                    return False
-            return True
-
-        def render_messages() -> None:
-            if not alive:
-                return
-            filtered = [_chat_row(m, page) for m in messages if passes_filters(m)]
-            chat_list.controls = filtered
 
         def handle_message(msg: dict) -> None:
             if msg.get("type") == "chat":
@@ -299,9 +468,13 @@ def run_flet_app(manager: TwitchClientManager) -> None:
                     del messages[0]
                 render_messages()
             else:
-                console_list.controls.append(_status_row(msg.get("message", "Событие")))
+                text = msg.get("message", "Событие")
+                console_texts.append(text)
+                console_list.controls.append(_status_row(text))
                 if len(console_list.controls) > max_console:
                     del console_list.controls[0]
+                if len(console_texts) > max_console:
+                    del console_texts[0]
             console_list.auto_scroll = True
             # Update UI once after modifications.
             page.update()
@@ -336,6 +509,291 @@ def _set_autoscroll(list_view: ft.ListView, value: bool, page: ft.Page) -> None:
     page.update()
 
 
+def _telegram_tab(
+    page: ft.Page,
+    tg_manager: TelegramManager,
+    panel_color: str,
+    border_color: str,
+    text_color: str,
+    muted_color: str,
+) -> ft.Tab:
+    def post_ui(fn) -> None:
+        try:
+            page.invoke_later(fn)
+        except Exception:
+            # Fallback if invoke_later is unavailable.
+            fn()
+
+    api_id_field = ft.TextField(label="API ID", dense=True)
+    api_hash_field = ft.TextField(label="API Hash", dense=True, password=True)
+    phone_field = ft.TextField(label="Телефон (+7999...)", dense=True)
+    chat_id_field = ft.TextField(label="ID чата/канала/пользователя", dense=True)
+    code_field = ft.TextField(label="Код из Telegram", dense=True)
+    password_field = ft.TextField(label="Пароль 2FA (если есть)", dense=True, password=True)
+
+    info_text = ft.Text(
+        "Нажмите 'Отправить код', дождитесь SMS/Telegram, затем 'Подтвердить код'.",
+        color=muted_color,
+        size=12,
+    )
+    status_text = ft.Text("", color=muted_color, size=12)
+
+    accounts_column = ft.Column(spacing=12, expand=True)
+
+    def show_snack(text: str, color: str | None = None) -> None:
+        def _do() -> None:
+            status_text.value = text
+            page.snack_bar = ft.SnackBar(ft.Text(text), open=True, bgcolor=color)
+            page.update()
+
+        post_ui(_do)
+
+    def _account_card(acc) -> ft.Container:
+        status = "Авторизован" if acc.is_authorized else "Нужен вход"
+        api_id_field_local = ft.TextField(label="API ID", value=str(acc.api_id or ""), dense=True)
+        api_hash_field_local = ft.TextField(
+            label="API Hash", value=str(acc.api_hash or ""), dense=True, password=True
+        )
+        chat_field_local = ft.TextField(
+            label="ID чата/канала/пользователя", value=acc.chat_id or "", dense=True
+        )
+        chat_type_local = ft.Dropdown(
+            label="Тип",
+            options=[
+                ft.dropdown.Option("auto", "Авто"),
+                ft.dropdown.Option("channel", "Канал / группа (-100...)"),
+                ft.dropdown.Option("user", "Пользователь / бот (@username)"),
+            ],
+            value=acc.chat_type or "auto",
+            dense=True,
+        )
+        send_plain_switch = ft.Switch(label="Отправлять чистый текст", value=acc.send_plain)
+        send_switch_local = ft.Switch(label="Отправлять", value=acc.send_enabled)
+
+        for ctrl in [
+            api_id_field_local,
+            api_hash_field_local,
+            chat_field_local,
+            chat_type_local,
+            send_plain_switch,
+            send_switch_local,
+        ]:
+            ctrl.on_change = lambda e, a=acc: _auto_save_account(
+                a,
+                api_id_field_local,
+                api_hash_field_local,
+                chat_field_local,
+                chat_type_local,
+                send_plain_switch,
+                send_switch_local,
+            )
+
+        delete_btn = ft.TextButton(
+            text="Удалить",
+            icon="delete",
+            on_click=lambda _=None, a=acc: _delete_account(a),
+        )
+
+        return ft.Container(
+            padding=12,
+            bgcolor="#181c27",
+            border_radius=12,
+            border=ft.border.all(1, border_color),
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Text(acc.phone, weight=ft.FontWeight.W_600, color=text_color),
+                            ft.Text(status, color=muted_color, size=12),
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    ),
+                    ft.Row([api_id_field_local, api_hash_field_local], spacing=10),
+                    ft.Row(
+                        [chat_field_local, chat_type_local, send_switch_local, send_plain_switch],
+                        spacing=10,
+                        vertical_alignment="center",
+                    ),
+                    ft.Row([delete_btn], spacing=8, alignment=ft.MainAxisAlignment.END),
+                ],
+                spacing=8,
+            ),
+        )
+
+    def refresh_accounts() -> None:
+        def _render() -> None:
+            accounts_column.controls.clear()
+            try:
+                accounts = tg_manager.list_accounts()
+            except Exception as exc:  # pragma: no cover
+                accounts_column.controls.append(ft.Text(f"Ошибка: {exc}", color="red"))
+                page.update()
+                return
+            if not accounts:
+                accounts_column.controls.append(ft.Text("Нет аккаунтов", color=muted_color))
+            for acc in accounts:
+                accounts_column.controls.append(_account_card(acc))
+            page.update()
+
+        post_ui(_render)
+
+    def _reset_status(text: str = "") -> None:
+        status_text.value = text
+        post_ui(page.update)
+
+    def _auto_save_account(
+        acc,
+        api_id_field_local,
+        api_hash_field_local,
+        chat_field_local,
+        chat_type_local,
+        send_plain_switch,
+        send_switch_local,
+    ) -> None:
+        try:
+            new_api_id = int(api_id_field_local.value.strip())
+        except Exception:
+            return
+        new_hash = api_hash_field_local.value.strip()
+        new_chat = chat_field_local.value.strip()
+        new_chat_type = chat_type_local.value or "auto"
+        new_send_plain = send_plain_switch.value
+        new_send = send_switch_local.value
+
+        def task() -> None:
+            try:
+                tg_manager.update_account(
+                    phone=acc.phone,
+                    api_id=new_api_id,
+                    api_hash=new_hash,
+                    chat_id=new_chat,
+                    chat_type=new_chat_type,
+                    send_plain=new_send_plain,
+                    send_enabled=new_send,
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _delete_account(acc) -> None:
+        def task() -> None:
+            try:
+                tg_manager.delete_account(acc.phone, remove_session_file=True)
+                show_snack("Аккаунт удален")
+            except Exception as exc:  # pragma: no cover
+                show_snack(str(exc), color="#ef4444")
+            refresh_accounts()
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def request_code(_=None) -> None:
+        _reset_status()
+        try:
+            api_id = int(api_id_field.value.strip())
+            api_hash = api_hash_field.value.strip()
+            phone = phone_field.value.strip()
+        except Exception:
+            show_snack("Введите API ID, API Hash и телефон", color="#ef4444")
+            return
+        if not phone.startswith("+"):
+            show_snack("Телефон должен быть в формате +7999...", color="#ef4444")
+            return
+
+        def task() -> None:
+            try:
+                tg_manager.request_code(api_id, api_hash, phone)
+                show_snack("Код отправлен")
+            except Exception as exc:  # pragma: no cover
+                show_snack(str(exc), color="#ef4444")
+            refresh_accounts()
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def confirm_code(_=None) -> None:
+        _reset_status()
+        phone = phone_field.value.strip()
+        code = code_field.value.strip()
+        pwd = password_field.value.strip() or None
+        if not phone or not code:
+            show_snack("Введите телефон и код", color="#ef4444")
+            return
+
+        def task() -> None:
+            try:
+                tg_manager.confirm_code(phone, code, pwd)
+                show_snack("Успешно")
+            except Exception as exc:  # pragma: no cover
+                show_snack(str(exc), color="#ef4444")
+            refresh_accounts()
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def save_chat(_=None) -> None:
+        phone = phone_field.value.strip()
+        chat_id = chat_id_field.value.strip()
+        if not phone:
+            show_snack("Телефон обязателен", color="#ef4444")
+            return
+
+        def task() -> None:
+            try:
+                tg_manager.update_chat(phone, chat_id)
+                show_snack("Чат сохранен")
+            except Exception as exc:  # pragma: no cover
+                show_snack(str(exc), color="#ef4444")
+            refresh_accounts()
+
+        threading.Thread(target=task, daemon=True).start()
+
+    refresh_accounts()
+
+    return ft.Tab(
+        text="Telegram",
+        icon="send",
+        content=ft.Container(
+            padding=16,
+            border_radius=16,
+            bgcolor=panel_color,
+            border=ft.border.all(1, border_color),
+            content=ft.Column(
+                [
+                    ft.Text("Вход в Telegram аккаунты", size=18, weight=ft.FontWeight.W_700, color=text_color),
+                    ft.Text("Вводите телефон, API ID/Hash и ID чата. Код отправляется на телефон.", color=muted_color),
+                    info_text,
+                    ft.Row([api_id_field, api_hash_field], spacing=12),
+                    ft.Row([phone_field, chat_id_field, ], spacing=12),
+                    ft.Row([code_field, password_field], spacing=12),
+                    ft.Row(
+                        [
+                            ft.ElevatedButton(text="Отправить код", icon="sms", on_click=request_code),
+                            ft.ElevatedButton(text="Подтвердить код", icon="check", on_click=confirm_code),
+                            ft.TextButton(text="Сохранить чат", on_click=save_chat),
+                        ],
+                        spacing=10,
+                    ),
+                    status_text,
+                    ft.Text("Аккаунты", size=16, weight=ft.FontWeight.W_600, color=text_color),
+                    ft.Container(
+                        height=260,
+                        bgcolor="#0f131b",
+                        border_radius=12,
+                        border=ft.border.all(1, border_color),
+                        padding=10,
+                        content=ft.Column(
+                            [ft.Container(content=accounts_column, expand=True)],
+                            expand=True,
+                            spacing=0,
+                            scroll=ft.ScrollMode.ALWAYS,
+                        ),
+                    ),
+                ],
+                spacing=12,
+            ),
+        ),
+    )
+
+
 def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
     user = msg.get("display") or msg.get("user", "anon")
     text = msg.get("message", "")
@@ -360,8 +818,7 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
     def copy_word(word: str) -> None:
         try:
             page.set_clipboard(word)
-            page.snack_bar = ft.SnackBar(ft.Text(f'Скопировано: "{word}"'), open=True)
-            page.update()
+            _show_copy_animation(page, word)
         except Exception:
             pass
 
@@ -446,8 +903,62 @@ def _fmt_time(ts: str) -> str:
     return dt.strftime("%H:%M:%S")
 
 
+def _copy_console(console_texts: list[str], page: ft.Page) -> None:
+    text = "\n".join(console_texts).strip()
+    if not text:
+        page.snack_bar = ft.SnackBar(ft.Text("Нет логов для копирования"), open=True)
+        page.update()
+        return
+    try:
+        page.set_clipboard(text)
+        _show_copy_animation(page, "Логи скопированы")
+    except Exception:
+        page.snack_bar = ft.SnackBar(ft.Text("Не удалось скопировать"), open=True, bgcolor="#ef4444")
+        page.update()
+
+
+def _show_copy_animation(page: ft.Page, text: str) -> None:
+    """Small floating toast with fade in/out animation showing copied text."""
+    preview = text if len(text) <= 60 else text[:57] + "..."
+    toast = ft.Container(
+        content=ft.Row(
+            [
+                ft.Icon("content_copy", color="#e5e7eb", size=18),
+                ft.Text(f"Скопировано: {preview}", color="#e5e7eb", size=13, weight=ft.FontWeight.W_600),
+            ],
+            spacing=8,
+            alignment=ft.MainAxisAlignment.CENTER,
+        ),
+        padding=12,
+        bgcolor="rgba(17,24,39,0.92)",
+        border_radius=16,
+        shadow=ft.BoxShadow(blur_radius=10, color="rgba(0,0,0,0.35)", offset=ft.Offset(0, 4)),
+        animate_opacity=300,
+        opacity=0,
+        margin=ft.margin.symmetric(horizontal=16, vertical=8),
+    )
+    page.overlay.append(toast)
+    page.update()
+    toast.opacity = 1
+    page.update()
+
+    async def fade_out() -> None:
+        await asyncio.sleep(1.4)
+        toast.opacity = 0
+        page.update()
+        await asyncio.sleep(0.35)
+        try:
+            page.overlay.remove(toast)
+        except ValueError:
+            pass
+        page.update()
+
+    page.run_task(fade_out)
+
+
 def _apply_settings(
     manager: TwitchClientManager,
+    config_store: AppConfigStore,
     nick_field: ft.TextField,
     channel_field: ft.TextField,
     token_field: ft.TextField,
@@ -482,3 +993,26 @@ def _apply_settings(
     console_list.auto_scroll = True
     page.snack_bar = ft.SnackBar(ft.Text("Параметры применены, идёт подключение"), open=True)
     page.update()
+    # Persist Twitch settings to config
+    config_store.config.setdefault("twitch", {}).update(
+        {
+            "nickname": new_settings.nickname,
+            "channel": new_settings.channel,
+            "token": new_settings.oauth_token if new_settings.oauth_token != "SCHMOOPIIE" else "",
+            "irc_host": new_settings.irc_host,
+            "irc_port": new_settings.irc_port,
+            "use_ssl": new_settings.use_ssl,
+        }
+    )
+    config_store.save()
+
+
+def _disconnect(manager: TwitchClientManager, console_list: ft.ListView, page: ft.Page) -> None:
+    def task() -> None:
+        manager.shutdown()
+        console_list.controls.append(_status_row("Отключено от Twitch"))
+        console_list.auto_scroll = True
+        page.snack_bar = ft.SnackBar(ft.Text("Отключено"), open=True)
+        page.update()
+
+    threading.Thread(target=task, daemon=True).start()
