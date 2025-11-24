@@ -19,6 +19,7 @@ DEFAULT_CONFIG = {
         "irc_host": "irc.chat.twitch.tv",
         "irc_port": 6697,
         "use_ssl": True,
+        "static_nick": False,
     },
     "ui": {
         "filters": {
@@ -35,7 +36,15 @@ DEFAULT_CONFIG = {
 
 
 def _anonymous_nick() -> str:
-    return f"justinfan{random.randint(10000, 99999)}"
+    
+    str1 = '0123456789'
+    str2 = 'abcdefghijklmnopqrstuvwxyz'
+    str3 = str2.upper() 
+    str4 = str1+str2+str3 
+    ls = list(str4)
+    random.shuffle(ls)
+    psw = ''.join([random.choice(ls) for x in range(12)])
+    return f"{psw}{random.randint(10000, 99999)}"
 
 
 def _env(name: str, default: str | None = None) -> str | None:
