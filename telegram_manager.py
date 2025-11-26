@@ -1,14 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import json
 import os
 import threading
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, List, Optional
+from concurrent.futures import TimeoutError
 
 from telethon import TelegramClient
-from telethon.errors import PhoneCodeExpiredError, PhoneCodeInvalidError, SessionPasswordNeededError
+from telethon.errors import (
+    ApiIdInvalidError,
+    FloodWaitError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    PhoneNumberBannedError,
+    PhoneNumberUnoccupiedError,
+    SessionPasswordNeededError,
+)
 from telethon.sessions import StringSession
 
 
@@ -42,6 +52,7 @@ class TelegramManager:
         self._pending: Dict[str, TelegramAccount] = {}
         self._clients: Dict[str, TelegramClient] = {}
         self._peer_cache: Dict[str, Dict[str, Any]] = {}
+        self._client_locks: Dict[str, asyncio.Lock] = {}
         self._lock = threading.Lock()
 
         self.loop = asyncio.new_event_loop()
@@ -57,18 +68,38 @@ class TelegramManager:
 
     def request_code(self, api_id: int, api_hash: str, phone: str) -> str:
         phone = self._normalize_phone(phone)
-        if not phone.startswith("+"):
-            raise ValueError("Телефон должен быть в формате +7999...")
-        account = self._get_or_create_account(api_id, api_hash, phone, persist=False)
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        if not phone.startswith("+") or len(digits) < 10:
+            raise ValueError("Телефон должен быть в формате +7999... (мин. 10 цифр)")
+        if not api_id or api_id <= 0:
+            raise ValueError("API ID должен быть положительным числом")
+        if not api_hash or len(str(api_hash).strip()) < 10:
+            raise ValueError("API Hash указан некорректно")
+
+        account = self._get_or_create_account(api_id, api_hash, phone, persist=True)
         fut = asyncio.run_coroutine_threadsafe(self._send_code(account), self.loop)
-        fut.result()
+        try:
+            fut.result(timeout=45)
+        except TimeoutError:
+            msg = "Отправка кода зависла, попробуйте ещё раз"
+            self._publish_status(msg)
+            raise TimeoutError("Отправка кода истекла по таймауту (45s)")
         return "Код отправлен"
 
     def confirm_code(self, phone: str, code: str, password: Optional[str] = None) -> str:
         phone = self._normalize_phone(phone)
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        if not phone.startswith("+") or len(digits) < 10:
+            raise ValueError("Телефон должен быть в формате +7999... (мин. 10 цифр)")
+
         account = self._get_account_any(phone)
         fut = asyncio.run_coroutine_threadsafe(self._do_confirm(account, code, password), self.loop)
-        fut.result()
+        try:
+            fut.result(timeout=45)
+        except TimeoutError:
+            msg = "Подтверждение кода зависло, попробуйте ещё раз"
+            self._publish_status(msg)
+            raise TimeoutError("Подтверждение кода истекло по таймауту (45s)")
         return "Авторизовано"
 
     def update_chat(self, phone: str, chat_id: str, chat_type: Optional[str] = None) -> None:
@@ -98,9 +129,12 @@ class TelegramManager:
     ) -> TelegramAccount:
         phone = self._normalize_phone(phone)
         account = self._require_account(phone)
+        api_changed = False
         if api_id is not None:
+            api_changed = api_changed or account.api_id != api_id
             account.api_id = api_id
         if api_hash is not None:
+            api_changed = api_changed or account.api_hash != api_hash
             account.api_hash = api_hash
         if chat_id is not None:
             account.chat_id = chat_id
@@ -110,6 +144,8 @@ class TelegramManager:
             account.send_enabled = send_enabled
         if send_plain is not None:
             account.send_plain = send_plain
+        if api_changed:
+            self._drop_client(phone)
         self._save_state()
         return account
 
@@ -130,29 +166,80 @@ class TelegramManager:
 
     # ---------- Async internals ----------
     async def _send_code(self, account: TelegramAccount) -> None:
-        client = await self._ensure_client(account)
-        await client.connect()
-        await client.send_code_request(account.phone)
-        self._publish_status(f"Код отправлен на {account.phone}")
+        lock = self._get_client_lock(account.phone)
+        async with lock:
+            # Сбрасываем старый клиент/сессию перед новой отправкой кода.
+            await self._reset_client_session(account)
+            client = await self._ensure_client(account)
+            await client.connect()
+            self._publish_status(f"Запрос кода для {account.phone}...")
+            try:
+                try:
+                    await asyncio.wait_for(client.send_code_request(account.phone), timeout=30)
+                except Exception:
+                    # Fallback: force SMS if первый запрос не прошёл (иногда Telegram предпочитает app code).
+                    await asyncio.wait_for(client.send_code_request(account.phone, force_sms=True), timeout=30)
+            except FloodWaitError as exc:
+                msg = f"Flood wait {exc.seconds}s — попробуйте позже"
+                self._publish_status(msg)
+                logging.warning(msg)
+                raise ValueError(msg) from exc
+            except PhoneNumberBannedError as exc:
+                msg = "Номер заблокирован Telegram"
+                self._publish_status(msg)
+                logging.warning(msg)
+                raise ValueError(msg) from exc
+            except PhoneNumberUnoccupiedError as exc:
+                msg = "Номер не привязан к Telegram"
+                self._publish_status(msg)
+                logging.warning(msg)
+                raise ValueError(msg) from exc
+            except ApiIdInvalidError as exc:
+                msg = "API ID/Hash некорректны"
+                self._publish_status(msg)
+                logging.warning(msg)
+                raise ValueError(msg) from exc
+            except Exception as exc:  # pragma: no cover
+                self._publish_status(f"Не удалось отправить код: {exc}")
+                logging.exception("Не удалось отправить код для %s: %s", account.phone, exc)
+                raise
+
+            # Ensure account is persisted and visible in UI right after code request.
+            account.is_authorized = False
+            with self._lock:
+                self._accounts[account.phone] = account
+            self._save_state()
+            self._publish_status(f"Код отправлен на {account.phone}")
+            logging.info("Код отправлен на %s", account.phone)
 
     async def _do_confirm(self, account: TelegramAccount, code: str, password: Optional[str]) -> None:
-        client = await self._ensure_client(account)
-        await client.connect()
-        try:
-            await client.sign_in(phone=account.phone, code=code)
-        except SessionPasswordNeededError:
-            if not password:
-                raise
-            await client.sign_in(password=password)
-        except (PhoneCodeInvalidError, PhoneCodeExpiredError) as exc:
-            raise ValueError("Неверный или просроченный код") from exc
-        account.is_authorized = await client.is_user_authorized()
-        if account.is_authorized:
-            account.session_string = client.session.save()
-            self._publish_status(f"Телеграм {account.phone} авторизован")
-        else:
-            self._publish_status(f"Не удалось авторизовать {account.phone}")
-        self._promote_pending(account.phone, account)
+        lock = self._get_client_lock(account.phone)
+        async with lock:
+            client = await self._ensure_client(account)
+            await client.connect()
+            try:
+                await asyncio.wait_for(client.sign_in(phone=account.phone, code=code), timeout=30)
+            except SessionPasswordNeededError:
+                if not password:
+                    self._publish_status("Нужен пароль 2FA")
+                    logging.warning("Нужен пароль 2FA для %s", account.phone)
+                    raise
+                await asyncio.wait_for(client.sign_in(password=password), timeout=30)
+            except (PhoneCodeInvalidError, PhoneCodeExpiredError) as exc:
+                msg = "Неверный или просроченный код"
+                self._publish_status(msg)
+                logging.warning("%s для %s", msg, account.phone)
+                raise ValueError(msg) from exc
+            account.is_authorized = await client.is_user_authorized()
+            if account.is_authorized:
+                account.session_string = client.session.save()
+                self._publish_status(f"Телеграм {account.phone} авторизован")
+                logging.info("Телеграм %s авторизован", account.phone)
+            else:
+                msg = f"Не удалось авторизовать {account.phone}"
+                self._publish_status(msg)
+                logging.warning(msg)
+            self._promote_pending(account.phone, account)
 
     async def _broadcast_message(self, msg: dict) -> None:
         text_raw = msg.get("message") or ""
@@ -172,15 +259,17 @@ class TelegramManager:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _send_to_account(self, acc: TelegramAccount, text_raw: str, channel: str, display: str) -> None:
-        try:
-            client = await self._ensure_client(acc)
-            if not client.is_connected():
-                await client.connect()
-            entity = await self._resolve_entity(client, acc, acc.chat_id)
-            payload = text_raw if acc.send_plain else f"[{channel}] {display}: {text_raw}"
-            await client.send_message(entity, payload)
-        except Exception as exc:  # pragma: no cover
-            self._publish_status(f"Ошибка отправки для {acc.phone}: {exc}")
+        lock = self._get_client_lock(acc.phone)
+        async with lock:
+            try:
+                client = await self._ensure_client(acc)
+                if not client.is_connected():
+                    await client.connect()
+                entity = await self._resolve_entity(client, acc, acc.chat_id)
+                payload = text_raw if acc.send_plain else f"[{channel}] {display}: {text_raw}"
+                await client.send_message(entity, payload)
+            except Exception as exc:  # pragma: no cover
+                self._publish_status(f"Ошибка отправки для {acc.phone}: {exc}")
 
     async def _ensure_client(self, account: TelegramAccount) -> TelegramClient:
         if account.phone in self._clients:
@@ -278,7 +367,8 @@ class TelegramManager:
         with self._lock:
             if phone in self._pending:
                 self._pending.pop(phone, None)
-                self._accounts[phone] = account
+            # Always persist latest auth/session info.
+            self._accounts[phone] = account
             self._save_state()
 
     # ---------- Utils ----------
@@ -294,9 +384,12 @@ class TelegramManager:
                 else:
                     self._pending[phone] = account
             else:
+                api_changed = (account.api_id != api_id) or (account.api_hash != api_hash)
                 account.api_id = api_id
                 account.api_hash = api_hash
                 if account.phone in self._accounts:
+                    if api_changed:
+                        self._drop_client(account.phone)
                     self._save_state()
             return account
 
@@ -315,22 +408,66 @@ class TelegramManager:
                 raise ValueError("Сначала запросите код для этого номера")
             return account
 
-    def _get_client_lock(self, phone: str) -> threading.Lock:
+    def _get_client_lock(self, phone: str) -> asyncio.Lock:
         with self._lock:
+            phone = self._normalize_phone(phone)
             lock = self._client_locks.get(phone)
             if not lock:
-                lock = threading.Lock()
+                lock = asyncio.Lock()
                 self._client_locks[phone] = lock
             return lock
 
     def _normalize_phone(self, phone: str) -> str:
-        return (phone or "").strip().replace(" ", "")
+        """Normalize phone to a canonical +XXXXXXXX format (best effort)."""
+        raw = (phone or "").strip().replace(" ", "")
+        if not raw:
+            return ""
+        if raw.startswith("+"):
+            return raw
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if not digits:
+            return ""
+        # Heuristic: convert Russian 8XXXXXXXXXX to +7XXXXXXXXXX
+        if len(digits) == 11 and digits.startswith("8"):
+            return "+7" + digits[1:]
+        return f"+{digits}"
+
+    async def _reset_client_session(self, account: TelegramAccount) -> None:
+        """Drop cached client/session for this account (used on auth failures)."""
+        phone = account.phone
+        client = self._clients.pop(phone, None)
+        if client:
+            try:
+                await asyncio.wait_for(client.log_out(), timeout=10)
+            except Exception:
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=5)
+                except Exception:
+                    pass
+        account.session_string = None
+        account.is_authorized = False
+
+    def _drop_client(self, phone: str) -> None:
+        """Disconnect and forget cached client for a phone (e.g., when API keys change)."""
+        phone = self._normalize_phone(phone)
+        client = self._clients.pop(phone, None)
+        if client:
+            try:
+                if asyncio.get_running_loop() is self.loop:
+                    fut = client.disconnect()
+                    if asyncio.iscoroutine(fut):
+                        self.loop.create_task(fut)
+                else:
+                    asyncio.run_coroutine_threadsafe(client.disconnect(), self.loop).result()
+            except Exception:
+                pass
 
     def _publish_status(self, text: str) -> None:
         try:
             self.bus.publish({"type": "status", "message": text})
         except Exception:
             pass
+        logging.info(text)
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self.loop)
