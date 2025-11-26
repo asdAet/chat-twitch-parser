@@ -5,7 +5,7 @@ from datetime import datetime
 
 import flet as ft
 
-from config import Settings, AppConfigStore
+from config import Settings, AppConfigStore, build_settings
 from twitch_manager import TwitchClientManager
 from telegram_manager import TelegramManager
 from telegram_relay import TelegramRelay
@@ -391,6 +391,8 @@ def run_flet_app(
                                         port_field,
                                         ssl_switch,
                                         console_list,
+                                        header_nick_text,
+                                        header_channel_text,
                                         page,
                                     ),
                                     style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
@@ -498,6 +500,7 @@ def run_flet_app(
                 pump_task.cancel()
             manager.bus.unsubscribe(msg_queue)
             manager.shutdown()
+            tg_manager.stop()
 
         page.on_disconnect = cleanup
 
@@ -530,6 +533,13 @@ def _telegram_tab(
     chat_id_field = ft.TextField(label="ID чата/канала/пользователя", dense=True)
     code_field = ft.TextField(label="Код из Telegram", dense=True)
     password_field = ft.TextField(label="Пароль 2FA (если есть)", dense=True, password=True)
+    session_field = ft.TextField(
+        label="StringSession (вставьте вручную)",
+        dense=True,
+        multiline=True,
+        min_lines=2,
+        max_lines=3,
+    )
 
     info_text = ft.Text(
         "Нажмите 'Отправить код', дождитесь SMS/Telegram, затем 'Подтвердить код'.",
@@ -537,8 +547,32 @@ def _telegram_tab(
         size=12,
     )
     status_text = ft.Text("", color=muted_color, size=12)
+    state_label = ft.Text("Статус: готово", color=text_color, size=13, weight=ft.FontWeight.W_600)
 
     accounts_column = ft.Column(spacing=12, expand=True)
+
+    def set_state(text: str, color: str | None = None) -> None:
+        """Update status label in Telegram tab."""
+        def _do() -> None:
+            state_label.value = f"Статус: {text}"
+            if color:
+                state_label.color = color
+            page.update()
+
+        post_ui(_do)
+
+    def normalize_phone_ui(raw: str) -> str:
+        """Best-effort phone normalization for UI inputs."""
+        val = (raw or "").strip().replace(" ", "")
+        if not val:
+            return ""
+        if val.startswith("+"):
+            return val
+        if val.isdigit():
+            if len(val) == 11 and val.startswith("8"):
+                return "+7" + val[1:]
+            return "+" + val
+        return val
 
     def show_snack(text: str, color: str | None = None) -> None:
         def _do() -> None:
@@ -633,6 +667,7 @@ def _telegram_tab(
                 accounts_column.controls.append(ft.Text("Нет аккаунтов", color=muted_color))
             for acc in accounts:
                 accounts_column.controls.append(_account_card(acc))
+            set_state("готово" if accounts else "нет аккаунтов")
             page.update()
 
         post_ui(_render)
@@ -692,49 +727,86 @@ def _telegram_tab(
         try:
             api_id = int(api_id_field.value.strip())
             api_hash = api_hash_field.value.strip()
-            phone = phone_field.value.strip()
+            phone = normalize_phone_ui(phone_field.value)
         except Exception:
             show_snack("Введите API ID, API Hash и телефон", color="#ef4444")
             return
-        if not phone.startswith("+"):
-            show_snack("Телефон должен быть в формате +7999...", color="#ef4444")
-            return
+        phone_field.value = phone
+        set_state("отправка кода...", "#f59e0b")
 
         def task() -> None:
             try:
                 tg_manager.request_code(api_id, api_hash, phone)
                 show_snack("Код отправлен")
+                set_state("код отправлен, введите его", "#22c55e")
             except Exception as exc:  # pragma: no cover
                 show_snack(str(exc), color="#ef4444")
+                set_state(f"ошибка: {exc}", "#ef4444")
             refresh_accounts()
 
         threading.Thread(target=task, daemon=True).start()
 
     def confirm_code(_=None) -> None:
         _reset_status()
-        phone = phone_field.value.strip()
+        phone = normalize_phone_ui(phone_field.value)
         code = code_field.value.strip()
         pwd = password_field.value.strip() or None
         if not phone or not code:
             show_snack("Введите телефон и код", color="#ef4444")
             return
+        phone_field.value = phone
+        set_state("подтверждение кода...", "#f59e0b")
 
         def task() -> None:
             try:
                 tg_manager.confirm_code(phone, code, pwd)
                 show_snack("Успешно")
+                set_state("авторизовано", "#22c55e")
             except Exception as exc:  # pragma: no cover
                 show_snack(str(exc), color="#ef4444")
+                if "2fa" in str(exc).lower() or "password" in str(exc).lower():
+                    set_state("нужен 2FA пароль", "#f59e0b")
+                else:
+                    set_state(f"ошибка: {exc}", "#ef4444")
+            refresh_accounts()
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def import_session(_=None) -> None:
+        _reset_status()
+        try:
+            api_id = int(api_id_field.value.strip())
+            api_hash = api_hash_field.value.strip()
+            phone = normalize_phone_ui(phone_field.value)
+            session_str = (session_field.value or "").strip()
+        except Exception:
+            show_snack("Введите API ID, API Hash и телефон", color="#ef4444")
+            return
+        if not session_str:
+            show_snack("Вставьте строку сессии", color="#ef4444")
+            return
+        phone_field.value = phone
+        set_state("проверка сессии...", "#f59e0b")
+
+        def task() -> None:
+            try:
+                tg_manager.import_session_string(api_id, api_hash, phone, session_str)
+                show_snack("Сессия импортирована")
+                set_state("авторизовано", "#22c55e")
+            except Exception as exc:  # pragma: no cover
+                show_snack(str(exc), color="#ef4444")
+                set_state(f"ошибка: {exc}", "#ef4444")
             refresh_accounts()
 
         threading.Thread(target=task, daemon=True).start()
 
     def save_chat(_=None) -> None:
-        phone = phone_field.value.strip()
+        phone = normalize_phone_ui(phone_field.value)
         chat_id = chat_id_field.value.strip()
         if not phone:
             show_snack("Телефон обязателен", color="#ef4444")
             return
+        phone_field.value = phone
 
         def task() -> None:
             try:
@@ -742,6 +814,7 @@ def _telegram_tab(
                 show_snack("Чат сохранен")
             except Exception as exc:  # pragma: no cover
                 show_snack(str(exc), color="#ef4444")
+                set_state(f"ошибка: {exc}", "#ef4444")
             refresh_accounts()
 
         threading.Thread(target=task, daemon=True).start()
@@ -759,20 +832,30 @@ def _telegram_tab(
             content=ft.Column(
                 [
                     ft.Text("Вход в Telegram аккаунты", size=18, weight=ft.FontWeight.W_700, color=text_color),
-                    ft.Text("Вводите телефон, API ID/Hash и ID чата. Код отправляется на телефон.", color=muted_color),
+                    ft.Text(
+                        "Вводите телефон, API ID/Hash и ID чата. Можно запросить код или импортировать готовую StringSession.",
+                        color=muted_color,
+                    ),
                     info_text,
                     ft.Row([api_id_field, api_hash_field], spacing=12),
-                    ft.Row([phone_field, chat_id_field, ], spacing=12),
+                    ft.Row([phone_field, chat_id_field], spacing=12),
                     ft.Row([code_field, password_field], spacing=12),
+                    session_field,
                     ft.Row(
                         [
                             ft.ElevatedButton(text="Отправить код", icon="sms", on_click=request_code),
                             ft.ElevatedButton(text="Подтвердить код", icon="check", on_click=confirm_code),
+                            ft.ElevatedButton(
+                                text="Импорт StringSession",
+                                icon="download",
+                                on_click=import_session,
+                            ),
                             ft.TextButton(text="Сохранить чат", on_click=save_chat),
                         ],
                         spacing=10,
                     ),
                     status_text,
+                    state_label,
                     ft.Text("Аккаунты", size=16, weight=ft.FontWeight.W_600, color=text_color),
                     ft.Container(
                         height=260,
@@ -966,6 +1049,8 @@ def _apply_settings(
     port_field: ft.TextField,
     ssl_switch: ft.Switch,
     console_list: ft.ListView,
+    header_nick_text: ft.Text,
+    header_channel_text: ft.Text,
     page: ft.Page,
 ) -> None:
     """Read form, restart client in background, and log result."""
@@ -976,14 +1061,24 @@ def _apply_settings(
         page.update()
         return
 
-    new_settings = Settings(
-        nickname=nick_field.value.strip(),
-        channel=channel_field.value.strip().lstrip("#"),
-        oauth_token=token_field.value.strip() or "SCHMOOPIIE",
-        irc_host=host_field.value.strip() or "irc.chat.twitch.tv",
+    new_settings = build_settings(
+        nickname=nick_field.value.strip() or None,
+        oauth_token=token_field.value.strip() or None,
+        channel=channel_field.value.strip().lstrip("#") or None,
+        irc_host=host_field.value.strip() or None,
         irc_port=irc_port,
         use_ssl=ssl_switch.value,
     )
+
+    # Reflect normalized values (e.g., generated justinfan nick for anonymous mode).
+    nick_field.value = new_settings.nickname
+    channel_field.value = new_settings.channel
+    token_field.value = "" if new_settings.oauth_token == "SCHMOOPIIE" else new_settings.oauth_token
+    host_field.value = new_settings.irc_host
+    port_field.value = str(new_settings.irc_port)
+    ssl_switch.value = new_settings.use_ssl
+    header_nick_text.value = new_settings.nickname
+    header_channel_text.value = f"# {new_settings.channel}"
 
     def do_restart() -> None:
         manager.restart(new_settings)

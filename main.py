@@ -62,6 +62,7 @@ def main() -> None:
 
     manager.shutdown()
     relay.stop()
+    tg_manager.stop()
 
 
 if __name__ == "__main__":

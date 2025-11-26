@@ -57,9 +57,11 @@ class TwitchChatClient(threading.Thread):
         raw_sock.settimeout(30)
         self._sock = raw_sock
 
-        token = self.settings.oauth_token or "SCHMOOPIIE"
-        if not token.startswith("oauth:") and token != "SCHMOOPIIE":
-            token = f"oauth:{token}"
+        token = self._format_pass_token(self.settings.oauth_token)
+        if token == "oauth:schmoopiie":
+            logging.info(
+                "Используется анонимное подключение (SCHMOOPIIE). Если увидите 'Login authentication failed', укажите реальный OAuth токен."
+            )
         self._send(f"PASS {token}")
         self._send(f"NICK {self.settings.nickname}")
         # Ask for tags + membership to receive user badges/roles.
@@ -101,13 +103,37 @@ class TwitchChatClient(threading.Thread):
                 self.bus.publish(message_payload)
             return
 
-        # Publish other notices as system events for the UI.
-        if "NOTICE" in line or "JOIN" in line or "PART" in line:
-            info = line.split(" :", 1)
-            text = info[1] if len(info) > 1 else line
-            self.bus.publish(
-                {"type": "status", "message": text, "timestamp": self._now_iso()}
-            )
+        if line.startswith(":"):
+            prefix, rest = line[1:].split(" ", 1)
+            user = prefix.split("!", 1)[0]
+
+            # Parse IRC command token.
+            cmd = rest.split(" ", 1)[0]
+            cmd_lower = cmd.lower()
+
+            # Show only important notices; skip noisy JOIN/PART/NAMES spam.
+            if cmd_lower == "join" or cmd_lower == "part":
+                # Only show our own join/part to confirm presence.
+                if user.lower() == self.settings.nickname.lower():
+                    channel = rest.split()[1].lstrip("#") if len(rest.split()) > 1 else self.settings.channel
+                    action = "зашёл" if cmd_lower == "join" else "вышел"
+                    self._publish_status(f"{user} {action} в #{channel}")
+                return
+
+            if cmd_lower == "notice" or " NOTICE " in rest:
+                text = rest.split(" :", 1)[1] if " :" in rest else rest
+                self._publish_status(text)
+                return
+
+            # IRC numerics: show only warnings/errors (4xx/5xx), suppress MOTD/NAMES/etc.
+            if cmd.isdigit():
+                if cmd.startswith(("4", "5")):
+                    # Include the trailing message after the code.
+                    text = rest.split(" :", 1)[1] if " :" in rest else rest
+                    self._publish_status(text or rest)
+                return
+
+        # Ignore everything else to keep console clean.
 
     def _parse_privmsg(self, line: str) -> Optional[dict]:
         # Format with tags: @tags :user!user@... PRIVMSG #channel :message
@@ -185,3 +211,17 @@ class TwitchChatClient(threading.Thread):
     @staticmethod
     def _now_iso() -> str:
         return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def _format_pass_token(raw: Optional[str]) -> str:
+        """Normalize token to Twitch-required 'oauth:' format; fall back to anonymous placeholder."""
+        token = (raw or "").strip()
+        if not token or token.upper() == "SCHMOOPIIE":
+            return "oauth:schmoopiie"
+        if token.lower().startswith("oauth:"):
+            # Normalize prefix to lowercase while keeping the actual secret intact.
+            return f"oauth:{token.split(':', 1)[1]}"
+        return f"oauth:{token}"
+
+    def _publish_status(self, message: str) -> None:
+        self.bus.publish({"type": "status", "message": message, "timestamp": self._now_iso()})

@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import random
 import json
-import os
 import copy
 from dataclasses import dataclass
 
@@ -36,15 +35,14 @@ DEFAULT_CONFIG = {
 
 
 def _anonymous_nick() -> str:
-    
-    str1 = '0123456789'
-    str2 = 'abcdefghijklmnopqrstuvwxyz'
-    str3 = str2.upper() 
-    str4 = str1+str2+str3 
-    ls = list(str4)
+    str1 = "0123456789"
+    str2 = "abcdefghijklmnopqrstuvwxyz"
+    str3 = str2.upper()
+    alphabet = str1 + str2 + str3
+    ls = list(alphabet)
     random.shuffle(ls)
-    psw = ''.join([random.choice(ls) for x in range(12)])
-    return f"{psw}{random.randint(10000, 99999)}"
+    psw = "".join(random.choice(ls) for _ in range(8))
+    return f"justinfan{psw}"
 
 
 def _env(name: str, default: str | None = None) -> str | None:
@@ -71,15 +69,16 @@ def build_settings(
     use_ssl: bool | None = None,
 ) -> Settings:
     """Merge CLI args with environment defaults. OAuth token optional (anonymous by default)."""
-    nickname = nickname or _env("TWITCH_NICK") or _env("TWITCH_NICKNAME") or DEFAULT_NICKNAME
+    nickname = nickname or _env("TWITCH_NICK") or _env("TWITCH_NICKNAME")
     oauth_token = oauth_token or _env("TWITCH_OAUTH_TOKEN") or "SCHMOOPIIE"
     is_anonymous = not oauth_token or oauth_token == "SCHMOOPIIE"
     if is_anonymous:
         oauth_token = "SCHMOOPIIE"
-        if not nickname or not nickname.lower().startswith("justinfan"):
-            nickname = _anonymous_nick()
+        nickname = _anonymous_nick()
+    else:
+        nickname = nickname or DEFAULT_NICKNAME
 
-    # channel = channel or _env("TWITCH_CHANNEL") or DEFAULT_CHANNEL or nickname
+    channel = channel or _env("TWITCH_CHANNEL") or DEFAULT_CHANNEL or nickname
     if channel in {"", "channel_name"}:
         channel = nickname
     irc_host = irc_host or _env("TWITCH_IRC_HOST") or "irc.chat.twitch.tv"

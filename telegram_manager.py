@@ -5,6 +5,8 @@ import logging
 import json
 import os
 import threading
+import concurrent.futures
+import time
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, List, Optional
 from concurrent.futures import TimeoutError
@@ -53,13 +55,55 @@ class TelegramManager:
         self._clients: Dict[str, TelegramClient] = {}
         self._peer_cache: Dict[str, Dict[str, Any]] = {}
         self._client_locks: Dict[str, asyncio.Lock] = {}
+        self._rr_index: int = 0  # round-robin index for message dispatch
+        self._inflight: set[concurrent.futures.Future] = set()
+        self._flood_until: Dict[str, float] = {}
         self._lock = threading.Lock()
+        self._closed = False
+        self._session_dir = "sessions"
+        os.makedirs(self._session_dir, exist_ok=True)
 
         self.loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(target=self._run_loop, daemon=True)
         self._loop_thread.start()
 
         self._load_state()
+
+    def stop(self) -> None:
+        """Gracefully stop Telethon clients and the loop."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            clients = list(self._clients.values())
+            self._clients.clear()
+            inflight = list(self._inflight)
+            self._inflight.clear()
+        try:
+            # Cancel pending send/broadcast tasks before stopping loop.
+            for fut in inflight:
+                try:
+                    fut.cancel()
+                except Exception:
+                    pass
+            if inflight:
+                try:
+                    concurrent.futures.wait(inflight, timeout=3)
+                except Exception:
+                    pass
+            fut = asyncio.run_coroutine_threadsafe(self._graceful_shutdown(clients), self.loop)
+            fut.result(timeout=10)
+        except Exception:
+            try:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+            except Exception:
+                pass
+        if self._loop_thread.is_alive():
+            self._loop_thread.join(timeout=3)
+        try:
+            self.loop.close()
+        except Exception:
+            pass
 
     # ---------- Public API ----------
     def list_accounts(self) -> List[TelegramAccount]:
@@ -77,14 +121,48 @@ class TelegramManager:
             raise ValueError("API Hash указан некорректно")
 
         account = self._get_or_create_account(api_id, api_hash, phone, persist=True)
-        fut = asyncio.run_coroutine_threadsafe(self._send_code(account), self.loop)
+        # Сбрасываем старую сессию, если была, чтобы выдать новый код.
+        self._drop_client(account.phone)
+        self._clear_session_artifacts(account.phone)
+        account.session_string = None
+        account.is_authorized = False
+        self._save_state()
+        # Сразу покажем статус, чтобы не казалось, что «молчит».
+        self._publish_status(f"Запрос кода для {phone}...")
+        # Выполняем отправку синхронно (как в TEST.py), без отдельного event-loop потока.
+        self._send_code_blocking(account)
+        return "Код отправлен"
+ 
+    def import_session_string(self, api_id: int, api_hash: str, phone: str, session_string: str) -> str:
+        """Принять готовый StringSession вручную (например, скопированный из другого клиента)."""
+        phone = self._normalize_phone(phone)
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        if not phone.startswith("+") or len(digits) < 10:
+            raise ValueError("Телефон должен быть в формате +7999... (мин. 10 цифр)")
+        if not api_id or api_id <= 0:
+            raise ValueError("API ID должен быть положительным числом")
+        if not api_hash or len(str(api_hash).strip()) < 10:
+            raise ValueError("API Hash указан некорректно")
+        if not session_string or len(session_string.strip()) < 10:
+            raise ValueError("Пустая или некорректная строка сессии")
+
+        account = self._get_or_create_account(api_id, api_hash, phone, persist=True)
+        self._drop_client(account.phone)
+        self._clear_session_artifacts(account.phone)
+        account.session_string = session_string.strip()
+        account.is_authorized = False
+        self._save_state()
+        self._publish_status(f"Проверка StringSession для {phone}...")
+
+        fut = asyncio.run_coroutine_threadsafe(self._verify_imported_session(account), self.loop)
         try:
             fut.result(timeout=45)
         except TimeoutError:
-            msg = "Отправка кода зависла, попробуйте ещё раз"
+            msg = "Проверка сессии зависла, попробуйте ещё раз"
             self._publish_status(msg)
-            raise TimeoutError("Отправка кода истекла по таймауту (45s)")
-        return "Код отправлен"
+            raise TimeoutError("Проверка сессии истекла по таймауту (45s)")
+
+        return "Сессия сохранена"
 
     def confirm_code(self, phone: str, code: str, password: Optional[str] = None) -> str:
         phone = self._normalize_phone(phone)
@@ -115,6 +193,8 @@ class TelegramManager:
         phone = self._normalize_phone(phone)
         account = self._require_account(phone)
         account.send_enabled = enabled
+        if enabled:
+            self._flood_until.pop(phone, None)
         self._save_state()
 
     def update_account(
@@ -155,6 +235,7 @@ class TelegramManager:
             acc = self._accounts.pop(phone, None)
             self._pending.pop(phone, None)
             self._peer_cache.pop(phone, None)
+            self._flood_until.pop(phone, None)
         client = self._clients.pop(phone, None)
         if client:
             asyncio.run_coroutine_threadsafe(client.disconnect(), self.loop).result()
@@ -162,23 +243,115 @@ class TelegramManager:
         self._publish_status(f"Аккаунт {phone} удален")
 
     def enqueue_message(self, msg: dict) -> None:
-        asyncio.run_coroutine_threadsafe(self._broadcast_message(msg), self.loop)
+        if self._closed or self.loop.is_closed():
+            return
+        future = asyncio.run_coroutine_threadsafe(self._broadcast_message(msg), self.loop)
+        self._track_future(future)
 
     # ---------- Async internals ----------
+    def _send_code_blocking(self, account: TelegramAccount, modes: Optional[List[Dict[str, bool]]] = None) -> None:
+        """Send code using a fresh client in the current thread (like TEST.py)."""
+
+        async def send_once(force_sms: bool = False, current_number: bool = False) -> None:
+            # Fresh StringSession so мы можем сохранить её в accounts.json после запроса кода.
+            client = TelegramClient(StringSession(), account.api_id, account.api_hash)
+            await client.connect()
+            try:
+                await asyncio.wait_for(
+                    client.send_code_request(account.phone, force_sms=force_sms, current_number=current_number),
+                    timeout=30,
+                )
+                self._maybe_store_session_string(account, client)
+            finally:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+        modes = modes or [
+            {"current_number": False, "force_sms": False},
+            {"current_number": False, "force_sms": True},
+        ]
+
+        last_exc: Exception | None = None
+        for params in modes:
+            try:
+                asyncio.run(send_once(**params))
+                last_exc = None
+                break
+            except FloodWaitError as exc:
+                msg = f"Flood wait {exc.seconds}s — попробуйте позже"
+                self._publish_status(msg)
+                logging.warning(msg)
+                raise ValueError(msg) from exc
+            except PhoneNumberBannedError as exc:
+                msg = "Номер заблокирован Telegram"
+                self._publish_status(msg)
+                logging.warning(msg)
+                raise ValueError(msg) from exc
+            except PhoneNumberUnoccupiedError as exc:
+                msg = "Номер не привязан к Telegram"
+                self._publish_status(msg)
+                logging.warning(msg)
+                raise ValueError(msg) from exc
+            except ApiIdInvalidError as exc:
+                msg = "API ID/Hash некорректны"
+                self._publish_status(msg)
+                logging.warning(msg)
+                raise ValueError(msg) from exc
+            except Exception as exc:
+                last_exc = exc
+                continue
+
+        if last_exc:
+            self._publish_status(f"Не удалось отправить код: {last_exc}")
+            logging.exception("Не удалось отправить код для %s: %s", account.phone, last_exc)
+            raise last_exc
+
+        account.is_authorized = False
+        with self._lock:
+            self._accounts[account.phone] = account
+        self._save_state()
+        self._publish_status(f"Код отправлен на {account.phone}")
+        logging.info("Код отправлен на %s", account.phone)
+
+    async def _verify_imported_session(self, account: TelegramAccount) -> None:
+        """Validate provided StringSession and mark account as authorized if valid."""
+        client = TelegramClient(StringSession(account.session_string), account.api_id, account.api_hash, loop=self.loop)
+        await self._connect_with_timeout(client)
+        try:
+            authorized = await client.is_user_authorized()
+            if not authorized:
+                raise ValueError("Сессия не авторизована или истекла")
+            account.is_authorized = True
+            self._maybe_store_session_string(account, client)
+            self._publish_status(f"Сессия для {account.phone} импортирована")
+            logging.info("Сессия для %s импортирована", account.phone)
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        self._save_state()
+
     async def _send_code(self, account: TelegramAccount) -> None:
         lock = self._get_client_lock(account.phone)
         async with lock:
             # Сбрасываем старый клиент/сессию перед новой отправкой кода.
             await self._reset_client_session(account)
-            client = await self._ensure_client(account)
-            await client.connect()
-            self._publish_status(f"Запрос кода для {account.phone}...")
+            # Используем временный клиент, не кешируя его, чтобы избежать зависаний.
+            temp_client = TelegramClient(StringSession(), account.api_id, account.api_hash, loop=self.loop)
+            await self._connect_with_timeout(temp_client)
             try:
                 try:
-                    await asyncio.wait_for(client.send_code_request(account.phone), timeout=30)
+                    await asyncio.wait_for(
+                        temp_client.send_code_request(account.phone, current_number=True), timeout=30
+                    )
                 except Exception:
                     # Fallback: force SMS if первый запрос не прошёл (иногда Telegram предпочитает app code).
-                    await asyncio.wait_for(client.send_code_request(account.phone, force_sms=True), timeout=30)
+                    await asyncio.wait_for(
+                        temp_client.send_code_request(account.phone, force_sms=True), timeout=30
+                    )
             except FloodWaitError as exc:
                 msg = f"Flood wait {exc.seconds}s — попробуйте позже"
                 self._publish_status(msg)
@@ -206,17 +379,22 @@ class TelegramManager:
 
             # Ensure account is persisted and visible in UI right after code request.
             account.is_authorized = False
+            self._maybe_store_session_string(account, temp_client)
             with self._lock:
                 self._accounts[account.phone] = account
             self._save_state()
             self._publish_status(f"Код отправлен на {account.phone}")
             logging.info("Код отправлен на %s", account.phone)
+            try:
+                await temp_client.disconnect()
+            except Exception:
+                pass
 
     async def _do_confirm(self, account: TelegramAccount, code: str, password: Optional[str]) -> None:
         lock = self._get_client_lock(account.phone)
         async with lock:
             client = await self._ensure_client(account)
-            await client.connect()
+            await self._connect_with_timeout(client)
             try:
                 await asyncio.wait_for(client.sign_in(phone=account.phone, code=code), timeout=30)
             except SessionPasswordNeededError:
@@ -232,7 +410,7 @@ class TelegramManager:
                 raise ValueError(msg) from exc
             account.is_authorized = await client.is_user_authorized()
             if account.is_authorized:
-                account.session_string = client.session.save()
+                self._maybe_store_session_string(account, client)
                 self._publish_status(f"Телеграм {account.phone} авторизован")
                 logging.info("Телеграм %s авторизован", account.phone)
             else:
@@ -242,41 +420,84 @@ class TelegramManager:
             self._promote_pending(account.phone, account)
 
     async def _broadcast_message(self, msg: dict) -> None:
+        if self._closed or self.loop.is_closed():
+            return
         text_raw = msg.get("message") or ""
         channel = msg.get("channel") or ""
         display = msg.get("display") or msg.get("user") or "anon"
-        async with asyncio.Lock():
-            accounts = list(self._accounts.values())
+        with self._lock:
+            eligible = [
+                acc
+                for acc in self._accounts.values()
+                if acc.send_enabled
+                and acc.is_authorized
+                and acc.chat_id
+                and time.time() >= self._flood_until.get(acc.phone, 0)
+            ]
+        if not eligible:
+            self._publish_status("Нет доступных аккаунтов для отправки")
+            return
+
+        # Рассылаем всем подходящим аккаунтам параллельно, чтобы не тормозить доставку.
         tasks = []
-        for acc in accounts:
-            if not acc.send_enabled or not acc.is_authorized:
-                continue
-            if not acc.chat_id:
-                self._publish_status(f"Пропуск {acc.phone}: не задан ID чата")
+        for acc in eligible:
+            if time.time() < self._flood_until.get(acc.phone, 0):
                 continue
             tasks.append(self._send_to_account(acc, text_raw, channel, display))
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+
+        if not tasks:
+            return
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for acc, res in zip(eligible, results):
+            if isinstance(res, Exception):
+                self._publish_status(f"Ошибка отправки для {acc.phone}: {res}")
+                logging.exception("Ошибка отправки для %s: %s", acc.phone, res)
 
     async def _send_to_account(self, acc: TelegramAccount, text_raw: str, channel: str, display: str) -> None:
         lock = self._get_client_lock(acc.phone)
         async with lock:
-            try:
-                client = await self._ensure_client(acc)
-                if not client.is_connected():
-                    await client.connect()
-                entity = await self._resolve_entity(client, acc, acc.chat_id)
-                payload = text_raw if acc.send_plain else f"[{channel}] {display}: {text_raw}"
-                await client.send_message(entity, payload)
-            except Exception as exc:  # pragma: no cover
-                self._publish_status(f"Ошибка отправки для {acc.phone}: {exc}")
+            last_exc: Exception | None = None
+            for attempt in (1, 2):
+                try:
+                    client = await self._ensure_client(acc)
+                    if not client.is_connected():
+                        await self._connect_with_timeout(client)
+                    entity = await self._resolve_entity(client, acc, acc.chat_id)
+                    payload = text_raw if acc.send_plain else f"[{channel}] {display}: {text_raw}"
+                    await client.send_message(entity, payload)
+                    return
+                except FloodWaitError as exc:
+                    until = time.time() + exc.seconds
+                    self._flood_until[acc.phone] = until
+                    self._publish_status(f"FloodWait {exc.seconds}s для {acc.phone}. Пропускаем до истечения.")
+                    return
+                except Exception as exc:  # pragma: no cover
+                    last_exc = exc
+                    # Пересоздаём клиент и пробуем ещё раз один раз.
+                    self._drop_client(acc.phone)
+                    if isinstance(exc, ValueError) and "Повреждена сессия" in str(exc):
+                        acc.send_enabled = False
+                        acc.is_authorized = False
+                        self._save_state()
+                        self._publish_status(
+                            f"Сессия повреждена для {acc.phone}, отправка отключена до повторного входа"
+                        )
+                        return
+                    if attempt == 2:
+                        raise
+            if last_exc:
+                raise last_exc
 
     async def _ensure_client(self, account: TelegramAccount) -> TelegramClient:
         if account.phone in self._clients:
             return self._clients[account.phone]
-        session = StringSession(account.session_string or "")
-        client = TelegramClient(session, account.api_id, account.api_hash, loop=self.loop)
+        if self._closed or self.loop.is_closed():
+            raise RuntimeError("TelegramManager остановлен")
+
+        client = TelegramClient(self._build_session_obj(account), account.api_id, account.api_hash, loop=self.loop)
         await client.connect()
+        self._maybe_store_session_string(account, client)
         self._clients[account.phone] = client
         return client
 
@@ -432,6 +653,54 @@ class TelegramManager:
             return "+7" + digits[1:]
         return f"+{digits}"
 
+    def _session_path(self, phone: str) -> str:
+        sanitized = "".join(ch for ch in phone if ch.isdigit() or ch == "+").replace("+", "")
+        return os.path.join(self._session_dir, f"{sanitized or 'session'}.session")
+
+    def _build_session_obj(self, account: TelegramAccount):
+        """Return a session object for Telethon (StringSession preferred)."""
+        if account.session_string:
+            return StringSession(account.session_string)
+        session_file = self._session_path(account.phone)
+        # Для старых сессий сохраняем совместимость с файловым форматом.
+        if os.path.exists(session_file):
+            try:
+                os.makedirs(os.path.dirname(session_file), exist_ok=True)
+            except Exception:
+                pass
+            return session_file
+        # Новые логины — сразу в StringSession, чтобы сохранять в accounts.json.
+        return StringSession()
+
+    def _clear_session_artifacts(self, phone: str) -> None:
+        phone = self._normalize_phone(phone)
+        try:
+            os.remove(self._session_path(phone))
+        except FileNotFoundError:
+            return
+        except Exception:
+            logging.debug("Не удалось удалить файл сессии для %s", phone)
+
+    def _maybe_store_session_string(self, account: TelegramAccount, client: TelegramClient) -> None:
+        """Persist StringSession to accounts.json if available."""
+        try:
+            if isinstance(client.session, StringSession):
+                session_str = client.session.save()
+                if session_str and session_str != account.session_string:
+                    account.session_string = session_str
+                    self._save_state()
+        except Exception:  # pragma: no cover
+            logging.warning("Не удалось сохранить StringSession для %s", account.phone)
+
+    async def _connect_with_timeout(self, client: TelegramClient, timeout: int = 15) -> None:
+        try:
+            await asyncio.wait_for(client.connect(), timeout=timeout)
+        except Exception as exc:
+            msg = f"Не удалось подключиться к Telegram: {exc}"
+            self._publish_status(msg)
+            logging.warning(msg)
+            raise
+
     async def _reset_client_session(self, account: TelegramAccount) -> None:
         """Drop cached client/session for this account (used on auth failures)."""
         phone = account.phone
@@ -446,6 +715,7 @@ class TelegramManager:
                     pass
         account.session_string = None
         account.is_authorized = False
+        self._clear_session_artifacts(phone)
 
     def _drop_client(self, phone: str) -> None:
         """Disconnect and forget cached client for a phone (e.g., when API keys change)."""
@@ -472,3 +742,59 @@ class TelegramManager:
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
+
+    async def _graceful_shutdown(self, clients: list[TelegramClient]) -> None:
+        """Disconnect clients, cancel pending tasks, stop loop."""
+        async def _disc(client: TelegramClient) -> None:
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=5)
+            except Exception:
+                pass
+
+        if clients:
+            try:
+                await asyncio.gather(*[_disc(c) for c in clients], return_exceptions=True)
+            except Exception:
+                pass
+
+        current = asyncio.current_task(loop=self.loop)
+        tasks = [t for t in asyncio.all_tasks(loop=self.loop) if t is not current and not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            except Exception:
+                pass
+        self._clear_inflight()
+        try:
+            await self.loop.shutdown_asyncgens()
+        except Exception:
+            pass
+        try:
+            await self.loop.shutdown_default_executor()
+        except Exception:
+            pass
+        self.loop.stop()
+
+    def _track_future(self, fut: concurrent.futures.Future) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._inflight.add(fut)
+
+        def _done(_):
+            with self._lock:
+                self._inflight.discard(fut)
+
+        fut.add_done_callback(_done)
+
+    def _clear_inflight(self) -> None:
+        with self._lock:
+            inflight = list(self._inflight)
+            self._inflight.clear()
+        for fut in inflight:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
