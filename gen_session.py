@@ -9,9 +9,9 @@ import os
 STATE_FILE = "accounts.json"
 
 # Заполните свои данные. Телефон ОБЯЗАТЕЛЬНО как строка с плюсом.
-api_id = 32822982
-api_hash = "cb899d53e77c06047bb145619d119617"
-phone = "+79225506227"
+api_id = 00000000
+api_hash = ""
+phone = "+00000000000"
 
 
 async def main() -> None:
