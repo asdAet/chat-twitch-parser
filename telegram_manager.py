@@ -242,6 +242,23 @@ class TelegramManager:
         self._save_state()
         self._publish_status(f"Аккаунт {phone} удален")
 
+    def refresh_missing_titles(self, timeout_per_account: int = 8) -> bool:
+        """Fetch and persist nicknames for authorized accounts without title."""
+        with self._lock:
+            phones = [
+                acc.phone
+                for acc in self._accounts.values()
+                if acc.is_authorized and not (acc.title or "").strip()
+            ]
+        changed = False
+        for phone in phones:
+            fut = asyncio.run_coroutine_threadsafe(self._refresh_account_title(phone), self.loop)
+            try:
+                changed = bool(fut.result(timeout=timeout_per_account)) or changed
+            except Exception:
+                continue
+        return changed
+
     def enqueue_message(self, msg: dict) -> None:
         if self._closed or self.loop.is_closed():
             return
@@ -325,6 +342,8 @@ class TelegramManager:
                 raise ValueError("Сессия не авторизована или истекла")
             account.is_authorized = True
             self._maybe_store_session_string(account, client)
+            me = await client.get_me()
+            self._update_account_title_from_me(account, me)
             self._publish_status(f"Сессия для {account.phone} импортирована")
             logging.info("Сессия для %s импортирована", account.phone)
         finally:
@@ -411,6 +430,8 @@ class TelegramManager:
             account.is_authorized = await client.is_user_authorized()
             if account.is_authorized:
                 self._maybe_store_session_string(account, client)
+                me = await client.get_me()
+                self._update_account_title_from_me(account, me)
                 self._publish_status(f"Телеграм {account.phone} авторизован")
                 logging.info("Телеграм %s авторизован", account.phone)
             else:
@@ -500,6 +521,45 @@ class TelegramManager:
         self._maybe_store_session_string(account, client)
         self._clients[account.phone] = client
         return client
+
+    async def _refresh_account_title(self, phone: str) -> bool:
+        phone = self._normalize_phone(phone)
+        with self._lock:
+            account = self._accounts.get(phone)
+        if not account or not account.is_authorized:
+            return False
+        try:
+            client = await self._ensure_client(account)
+            if not client.is_connected():
+                await self._connect_with_timeout(client)
+            me = await client.get_me()
+        except Exception:
+            return False
+        old_title = account.title
+        self._update_account_title_from_me(account, me)
+        changed = account.title != old_title
+        if changed:
+            self._save_state()
+        return changed
+
+    def _update_account_title_from_me(self, account: TelegramAccount, me: Any) -> None:
+        title = self._resolve_account_title(me)
+        if title:
+            account.title = title
+
+    def _resolve_account_title(self, me: Any) -> str | None:
+        username = (getattr(me, "username", "") or "").strip()
+        if username:
+            return f"@{username}"
+        first_name = (getattr(me, "first_name", "") or "").strip()
+        last_name = (getattr(me, "last_name", "") or "").strip()
+        full_name = f"{first_name} {last_name}".strip()
+        if full_name:
+            return full_name
+        user_id = getattr(me, "id", None)
+        if user_id is not None:
+            return f"id{user_id}"
+        return None
 
     async def _resolve_entity(self, client: TelegramClient, account: TelegramAccount, chat_id: str):
         phone = account.phone
