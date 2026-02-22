@@ -49,7 +49,8 @@ def run_flet_app(
             use_ssl=True,
         )
 
-        page.title = f"Twitch чат #{initial.channel}"
+        # page.title = f"Twitch чат #{initial.channel}"
+        page.title = f"Twitch чат парсер"
         page.window.width = 1180
         page.window.height = 920
         page.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
