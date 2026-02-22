@@ -24,7 +24,7 @@ def run_flet_app(
         gray_bg = "#0f1115"
         gray_panel = "#151922"
         gray_soft = "#1d212c"
-        gray_border = "rgba(255,255,255,0.06)"
+        gray_border = "#0FFFFFFF"
         gray_text = "#e5e7eb"
         gray_muted = "#9ca3af"
         accent = "#d1d5db"
@@ -41,10 +41,8 @@ def run_flet_app(
         page.title = f"Twitch чат #{initial.channel}"
         page.window.width = 1180
         page.window.height = 920
-        page.update()
-        
-        page.horizontal_alignment = "stretch"
-        page.vertical_alignment = "stretch"
+        page.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
+        page.vertical_alignment = ft.MainAxisAlignment.START
         page.padding = 16
         page.theme = ft.Theme(
             color_scheme_seed="#d1d5db",
@@ -85,7 +83,7 @@ def run_flet_app(
             page.update()
 
         clear_button = ft.IconButton(
-            icon="delete_sweep",
+            icon=ft.Icons.DELETE_SWEEP,
             tooltip="Очистить чат",
             icon_size=22,
             on_click=clear_chat,
@@ -94,7 +92,7 @@ def run_flet_app(
 
         header = ft.Row(
             [
-                ft.Icon(name="chat_bubble_outline", color=accent, size=28),
+                ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, color=accent, size=28),
                 header_channel_text,
                 ft.Container(
                     padding=ft.padding.symmetric(horizontal=10, vertical=4),
@@ -102,7 +100,7 @@ def run_flet_app(
                     border_radius=12,
                     content=ft.Row(
                         [
-                            ft.Icon(name="person", size=18, color=accent),
+                            ft.Icon(ft.Icons.PERSON, size=18, color=accent),
                             header_nick_text,
                         ],
                         spacing=6,
@@ -114,23 +112,21 @@ def run_flet_app(
                     border_radius=12,
                     content=ft.Row(
                         [
-                            ft.Icon(name="rocket_launch_outlined", size=18, color=accent),
+                            ft.Icon(ft.Icons.ROCKET_LAUNCH_OUTLINED, size=18, color=accent),
                             ft.Text("Низкая задержка", size=14, weight=ft.FontWeight.W_500, color=gray_text),
                         ],
                         spacing=6,
                     ),
                 ),
                 ft.Container(expand=1),
-                ft.Row([auto_scroll_switch, clear_button], spacing=8, vertical_alignment="center"),
+                ft.Row([auto_scroll_switch, clear_button], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ],
             alignment=ft.MainAxisAlignment.START,
             spacing=12,
         )
 
-        chat_tab = ft.Tab(
-            text="Чат",
-            icon="forum",
-            content=ft.Container(
+        chat_tab = ft.Container(
+                expand=True,
                 padding=16,
                 border_radius=16,
                 bgcolor=gray_panel,
@@ -146,7 +142,6 @@ def run_flet_app(
                     spacing=12,
                     expand=True,
                 ),
-            ),
         )
 
         # Filters tab
@@ -158,7 +153,7 @@ def run_flet_app(
         nick_list_view = ft.ListView(spacing=4, auto_scroll=True, expand=True)
 
         def passes_filters(msg: dict) -> bool:
-            name_query = filter_name.value.strip().lower() if "filter_name" in locals() else ""
+            name_query = filter_name.value.strip().lower()
             if name_query:
                 display = (msg.get("display") or msg.get("user", "")).lower()
                 if name_query not in display:
@@ -171,19 +166,19 @@ def run_flet_app(
                     return False
 
             role_flags = []
-            if "only_owner" in locals() and only_owner.value:
+            if only_owner.value:
                 role_flags.append(bool(msg.get("is_owner")))
-            if "only_mod" in locals() and only_mod.value:
+            if only_mod.value:
                 role_flags.append(bool(msg.get("is_mod") or msg.get("is_owner")))
-            if "only_vip" in locals() and only_vip.value:
+            if only_vip.value:
                 role_flags.append(bool(msg.get("is_vip")))
-            if "only_sub" in locals() and only_sub.value:
+            if only_sub.value:
                 role_flags.append(bool(msg.get("is_sub")))
 
             if role_flags and not any(role_flags):
                 return False
 
-            if "hide_bots" in locals() and hide_bots.value:
+            if hide_bots.value:
                 uname = (msg.get("user") or "").lower()
                 if "bot" in uname or uname.endswith("bot"):
                     return False
@@ -208,7 +203,7 @@ def run_flet_app(
                             [
                                 ft.Text(name, color=gray_text),
                                 ft.IconButton(
-                                    icon="close",
+                                    icon=ft.Icons.CLOSE,
                                     icon_size=16,
                                     tooltip="Удалить",
                                     on_click=lambda e, n=name: remove_nick(n),
@@ -311,10 +306,8 @@ def run_flet_app(
         # Push initial filters to relay
         push_filters()
 
-        filters_tab = ft.Tab(
-            text="Фильтры",
-            icon="tune",
-            content=ft.Container(
+        filters_tab = ft.Container(
+                expand=True,
                 padding=16,
                 border_radius=16,
                 bgcolor=gray_panel,
@@ -327,8 +320,8 @@ def run_flet_app(
                             [
                                 nick_input,
                                 ft.ElevatedButton(
-                                    text="Добавить ник",
-                                    icon="add",
+                                    content="Добавить ник",
+                                    icon=ft.Icons.ADD,
                                     on_click=add_nick,
                                     style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
                                 ),
@@ -347,8 +340,8 @@ def run_flet_app(
                         ft.Row(
                             [
                                 ft.ElevatedButton(
-                                    text="Сбросить фильтры",
-                                    icon="restart_alt",
+                                    content="Сбросить фильтры",
+                                    icon=ft.Icons.RESTART_ALT,
                                     on_click=reset_filters,
                                     style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
                                 ),
@@ -359,13 +352,10 @@ def run_flet_app(
                     ],
                     spacing=12,
                 ),
-            ),
         )
 
-        settings_tab = ft.Tab(
-            text="Настройки",
-            icon="settings",
-            content=ft.Container(
+        settings_tab = ft.Container(
+                expand=True,
                 padding=18,
                 border_radius=16,
                 bgcolor=gray_panel,
@@ -375,12 +365,16 @@ def run_flet_app(
                         ft.Text("Подключение", size=18, weight=ft.FontWeight.W_700, color=gray_text),
                         ft.Row([nick_field, channel_field], spacing=12),
                         ft.Row([token_field], spacing=12),
-                        ft.Row([host_field, port_field, ssl_switch], spacing=12, vertical_alignment="center"),
+                        ft.Row(
+                            [host_field, port_field, ssl_switch],
+                            spacing=12,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
                         ft.Row(
                             [
                                 ft.ElevatedButton(
-                                    text="Подключить / Переподключить",
-                                    icon="sync",
+                                    content="Подключить / Переподключить",
+                                    icon=ft.Icons.SYNC,
                                     on_click=lambda _: _apply_settings(
                                         manager,
                                         config_store,
@@ -398,8 +392,8 @@ def run_flet_app(
                                     style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
                                 ),
                                 ft.ElevatedButton(
-                                    text="Отключиться",
-                                    icon="power_settings_new",
+                                    content="Отключиться",
+                                    icon=ft.Icons.POWER_SETTINGS_NEW,
                                     on_click=lambda _: _disconnect(manager, console_list, page),
                                     style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
                                 ),
@@ -410,13 +404,10 @@ def run_flet_app(
                     ],
                     spacing=14,
                 ),
-            ),
         )
 
-        console_tab = ft.Tab(
-            text="Консоль",
-            icon="terminal",
-            content=ft.Container(
+        console_tab = ft.Container(
+                expand=True,
                 padding=16,
                 border_radius=16,
                 bgcolor=gray_panel,
@@ -427,9 +418,9 @@ def run_flet_app(
                             [
                                 ft.Text("Логи / статус", size=18, weight=ft.FontWeight.W_700, color=gray_text, expand=1),
                                 ft.TextButton(
-                                    text="Копировать все",
+                                    content="Копировать все",
                                     on_click=lambda _: _copy_console(console_texts, page),
-                                    icon="content_copy",
+                                    icon=ft.Icons.CONTENT_COPY,
                                 ),
                             ],
                             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -439,21 +430,37 @@ def run_flet_app(
                     spacing=12,
                     expand=True,
                 ),
-            ),
-        )
-
-        tabs = ft.Tabs(
-            selected_index=0,
-            tabs=[chat_tab, filters_tab, settings_tab, console_tab],
-            expand=1,
-            indicator_color=accent,
         )
 
         telegram_tab = _telegram_tab(page, tg_manager, gray_panel, gray_border, gray_text, gray_muted)
 
-        tabs.tabs.insert(2, telegram_tab)
+        tabs = ft.Tabs(
+            selected_index=0,
+            length=5,
+            expand=1,
+            content=ft.Column(
+                controls=[
+                    ft.TabBar(
+                        tabs=[
+                            ft.Tab(label="Чат", icon=ft.Icons.FORUM),
+                            ft.Tab(label="Фильтры", icon=ft.Icons.TUNE),
+                            ft.Tab(label="Telegram", icon=ft.Icons.SEND),
+                            ft.Tab(label="Настройки", icon=ft.Icons.SETTINGS),
+                            ft.Tab(label="Консоль", icon=ft.Icons.TERMINAL),
+                        ],
+                        indicator_color=accent,
+                    ),
+                    ft.TabBarView(
+                        controls=[chat_tab, filters_tab, telegram_tab, settings_tab, console_tab],
+                        expand=True,
+                    ),
+                ],
+                spacing=0,
+                expand=True,
+            ),
+        )
 
-        layout = ft.Column([header, tabs], spacing=14, expand=True)
+        layout = ft.Column(controls=[header, tabs], spacing=14, expand=True)
 
         page.add(layout)
         page.update()
@@ -519,7 +526,7 @@ def _telegram_tab(
     border_color: str,
     text_color: str,
     muted_color: str,
-) -> ft.Tab:
+) -> ft.Control:
     def post_ui(fn) -> None:
         try:
             page.invoke_later(fn)
@@ -623,8 +630,8 @@ def _telegram_tab(
             )
 
         delete_btn = ft.TextButton(
-            text="Удалить",
-            icon="delete",
+            content="Удалить",
+            icon=ft.Icons.DELETE,
             on_click=lambda _=None, a=acc: _delete_account(a),
         )
 
@@ -646,7 +653,7 @@ def _telegram_tab(
                     ft.Row(
                         [chat_field_local, chat_type_local, send_switch_local, send_plain_switch],
                         spacing=10,
-                        vertical_alignment="center",
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     ft.Row([delete_btn], spacing=8, alignment=ft.MainAxisAlignment.END),
                 ],
@@ -821,10 +828,8 @@ def _telegram_tab(
 
     refresh_accounts()
 
-    return ft.Tab(
-        text="Telegram",
-        icon="send",
-        content=ft.Container(
+    return ft.Container(
+            expand=True,
             padding=16,
             border_radius=16,
             bgcolor=panel_color,
@@ -843,14 +848,14 @@ def _telegram_tab(
                     session_field,
                     ft.Row(
                         [
-                            ft.ElevatedButton(text="Отправить код", icon="sms", on_click=request_code),
-                            ft.ElevatedButton(text="Подтвердить код", icon="check", on_click=confirm_code),
+                            ft.ElevatedButton(content="Отправить код", icon=ft.Icons.SMS, on_click=request_code),
+                            ft.ElevatedButton(content="Подтвердить код", icon=ft.Icons.CHECK, on_click=confirm_code),
                             ft.ElevatedButton(
-                                text="Импорт StringSession",
-                                icon="download",
+                                content="Импорт StringSession",
+                                icon=ft.Icons.DOWNLOAD,
                                 on_click=import_session,
                             ),
-                            ft.TextButton(text="Сохранить чат", on_click=save_chat),
+                            ft.TextButton(content="Сохранить чат", on_click=save_chat),
                         ],
                         spacing=10,
                     ),
@@ -873,7 +878,6 @@ def _telegram_tab(
                 ],
                 spacing=12,
             ),
-        ),
     )
 
 
@@ -940,7 +944,7 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
         bgcolor="#171a21",
         border_radius=10,
         padding=8,
-        border=ft.border.all(1, "rgba(255,255,255,0.07)"),
+        border=ft.border.all(1, "#12FFFFFF"),
         content=ft.Column(
             [
                 ft.Row(
@@ -968,7 +972,7 @@ def _status_row(message: str) -> ft.Container:
         padding=10,
         content=ft.Row(
             [
-                ft.Icon(name="bolt", color="#d1d5db", size=18),
+                ft.Icon(ft.Icons.BOLT, color="#d1d5db", size=18),
                 ft.Text(message, color="#f1f5f9", size=13, expand=True),
                 ft.Text(_fmt_time(datetime.utcnow().isoformat()), size=11, color="#9ca3af"),
             ],
@@ -1006,16 +1010,16 @@ def _show_copy_animation(page: ft.Page, text: str) -> None:
     toast = ft.Container(
         content=ft.Row(
             [
-                ft.Icon("content_copy", color="#e5e7eb", size=18),
+                ft.Icon(ft.Icons.CONTENT_COPY, color="#e5e7eb", size=18),
                 ft.Text(f"Скопировано: {preview}", color="#e5e7eb", size=13, weight=ft.FontWeight.W_600),
             ],
             spacing=8,
             alignment=ft.MainAxisAlignment.CENTER,
         ),
         padding=12,
-        bgcolor="rgba(17,24,39,0.92)",
+        bgcolor="#EA111827",
         border_radius=16,
-        shadow=ft.BoxShadow(blur_radius=10, color="rgba(0,0,0,0.35)", offset=ft.Offset(0, 4)),
+        shadow=ft.BoxShadow(blur_radius=10, color="#59000000", offset=ft.Offset(0, 4)),
         animate_opacity=300,
         opacity=0,
         margin=ft.margin.symmetric(horizontal=16, vertical=8),

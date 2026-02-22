@@ -72,15 +72,18 @@ def build_settings(
     nickname = nickname or _env("TWITCH_NICK") or _env("TWITCH_NICKNAME")
     oauth_token = oauth_token or _env("TWITCH_OAUTH_TOKEN") or "SCHMOOPIIE"
     is_anonymous = not oauth_token or oauth_token == "SCHMOOPIIE"
+    # Save the user-provided nickname BEFORE it may be overwritten with justinfan,
+    # so it can still be used as the channel fallback.
+    channel_fallback = nickname
     if is_anonymous:
         oauth_token = "SCHMOOPIIE"
         nickname = _anonymous_nick()
     else:
         nickname = nickname or DEFAULT_NICKNAME
 
-    channel = channel or _env("TWITCH_CHANNEL") or DEFAULT_CHANNEL or nickname
+    channel = channel or _env("TWITCH_CHANNEL") or channel_fallback or DEFAULT_CHANNEL
     if channel in {"", "channel_name"}:
-        channel = nickname
+        channel = channel_fallback or nickname
     irc_host = irc_host or _env("TWITCH_IRC_HOST") or "irc.chat.twitch.tv"
     irc_port = int(irc_port or _env("TWITCH_IRC_PORT") or 6697)
     use_ssl_env = _env("TWITCH_USE_SSL")
