@@ -676,7 +676,7 @@ def _telegram_tab(
 
     def _account_card(acc) -> ft.Container:
         status = "Авторизован" if acc.is_authorized else "Нужен вход"
-        account_title = (acc.title or "").strip() or "Без никнейма"
+        account_title = (acc.title or "").strip() or (acc.phone or "Аккаунт")
         chat_field_local = ft.TextField(
             label="ID чата/канала/пользователя", value=acc.chat_id or "", dense=True
         )

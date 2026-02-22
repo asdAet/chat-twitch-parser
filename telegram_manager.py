@@ -248,7 +248,12 @@ class TelegramManager:
             phones = [
                 acc.phone
                 for acc in self._accounts.values()
-                if acc.is_authorized and not (acc.title or "").strip()
+                if not (acc.title or "").strip()
+                and (
+                    acc.is_authorized
+                    or bool(acc.session_string)
+                    or os.path.exists(self._session_path(acc.phone))
+                )
             ]
         changed = False
         for phone in phones:
@@ -526,7 +531,7 @@ class TelegramManager:
         phone = self._normalize_phone(phone)
         with self._lock:
             account = self._accounts.get(phone)
-        if not account or not account.is_authorized:
+        if not account:
             return False
         try:
             client = await self._ensure_client(account)
@@ -536,8 +541,10 @@ class TelegramManager:
         except Exception:
             return False
         old_title = account.title
+        old_auth = account.is_authorized
+        account.is_authorized = True
         self._update_account_title_from_me(account, me)
-        changed = account.title != old_title
+        changed = (account.title != old_title) or (account.is_authorized != old_auth)
         if changed:
             self._save_state()
         return changed
