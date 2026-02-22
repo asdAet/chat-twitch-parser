@@ -16,6 +16,7 @@ from telethon.errors import (
     ApiIdInvalidError,
     FloodWaitError,
     PhoneCodeExpiredError,
+    PhoneCodeHashEmptyError,
     PhoneCodeInvalidError,
     PhoneNumberBannedError,
     PhoneNumberUnoccupiedError,
@@ -43,6 +44,7 @@ class TelegramAccount:
     is_authorized: bool = False
     title: str | None = None
     session_string: str | None = None
+    phone_code_hash: str | None = None
 
 
 class TelegramManager:
@@ -58,7 +60,7 @@ class TelegramManager:
         self._rr_index: int = 0  # round-robin index for message dispatch
         self._inflight: set[concurrent.futures.Future] = set()
         self._flood_until: Dict[str, float] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._closed = False
         self._session_dir = "sessions"
         os.makedirs(self._session_dir, exist_ok=True)
@@ -125,6 +127,7 @@ class TelegramManager:
         self._drop_client(account.phone)
         self._clear_session_artifacts(account.phone)
         account.session_string = None
+        account.phone_code_hash = None
         account.is_authorized = False
         self._save_state()
         # Сразу покажем статус, чтобы не казалось, что «молчит».
@@ -150,6 +153,7 @@ class TelegramManager:
         self._drop_client(account.phone)
         self._clear_session_artifacts(account.phone)
         account.session_string = session_string.strip()
+        account.phone_code_hash = None
         account.is_authorized = False
         self._save_state()
         self._publish_status(f"Проверка StringSession для {phone}...")
@@ -274,15 +278,18 @@ class TelegramManager:
     def _send_code_blocking(self, account: TelegramAccount, modes: Optional[List[Dict[str, bool]]] = None) -> None:
         """Send code using a fresh client in the current thread (like TEST.py)."""
 
-        async def send_once(force_sms: bool = False, current_number: bool = False) -> None:
+        async def send_once(force_sms: bool = False) -> None:
             # Fresh StringSession so мы можем сохранить её в accounts.json после запроса кода.
             client = TelegramClient(StringSession(), account.api_id, account.api_hash)
             await client.connect()
             try:
-                await asyncio.wait_for(
-                    client.send_code_request(account.phone, force_sms=force_sms, current_number=current_number),
+                sent = await asyncio.wait_for(
+                    client.send_code_request(account.phone, force_sms=force_sms),
                     timeout=30,
                 )
+                account.phone_code_hash = getattr(sent, "phone_code_hash", None)
+                if not account.phone_code_hash:
+                    raise ValueError("Telegram не вернул phone_code_hash")
                 self._maybe_store_session_string(account, client)
             finally:
                 try:
@@ -291,8 +298,8 @@ class TelegramManager:
                     pass
 
         modes = modes or [
-            {"current_number": False, "force_sms": False},
-            {"current_number": False, "force_sms": True},
+            {"force_sms": False},
+            {"force_sms": True},
         ]
 
         last_exc: Exception | None = None
@@ -368,14 +375,10 @@ class TelegramManager:
             await self._connect_with_timeout(temp_client)
             try:
                 try:
-                    await asyncio.wait_for(
-                        temp_client.send_code_request(account.phone, current_number=True), timeout=30
-                    )
+                    sent = await asyncio.wait_for(temp_client.send_code_request(account.phone), timeout=30)
                 except Exception:
                     # Fallback: force SMS if первый запрос не прошёл (иногда Telegram предпочитает app code).
-                    await asyncio.wait_for(
-                        temp_client.send_code_request(account.phone, force_sms=True), timeout=30
-                    )
+                    sent = await asyncio.wait_for(temp_client.send_code_request(account.phone, force_sms=True), timeout=30)
             except FloodWaitError as exc:
                 msg = f"Flood wait {exc.seconds}s — попробуйте позже"
                 self._publish_status(msg)
@@ -403,6 +406,9 @@ class TelegramManager:
 
             # Ensure account is persisted and visible in UI right after code request.
             account.is_authorized = False
+            account.phone_code_hash = getattr(sent, "phone_code_hash", None)
+            if not account.phone_code_hash:
+                raise ValueError("Telegram не вернул phone_code_hash")
             self._maybe_store_session_string(account, temp_client)
             with self._lock:
                 self._accounts[account.phone] = account
@@ -419,21 +425,30 @@ class TelegramManager:
         async with lock:
             client = await self._ensure_client(account)
             await self._connect_with_timeout(client)
+            phone_code_hash = (account.phone_code_hash or "").strip()
+            if not phone_code_hash:
+                msg = "Сначала запросите код заново"
+                self._publish_status(msg)
+                raise ValueError(msg)
             try:
-                await asyncio.wait_for(client.sign_in(phone=account.phone, code=code), timeout=30)
+                await asyncio.wait_for(
+                    client.sign_in(phone=account.phone, code=code, phone_code_hash=phone_code_hash),
+                    timeout=30,
+                )
             except SessionPasswordNeededError:
                 if not password:
                     self._publish_status("Нужен пароль 2FA")
                     logging.warning("Нужен пароль 2FA для %s", account.phone)
                     raise
                 await asyncio.wait_for(client.sign_in(password=password), timeout=30)
-            except (PhoneCodeInvalidError, PhoneCodeExpiredError) as exc:
+            except (PhoneCodeInvalidError, PhoneCodeExpiredError, PhoneCodeHashEmptyError) as exc:
                 msg = "Неверный или просроченный код"
                 self._publish_status(msg)
                 logging.warning("%s для %s", msg, account.phone)
                 raise ValueError(msg) from exc
             account.is_authorized = await client.is_user_authorized()
             if account.is_authorized:
+                account.phone_code_hash = None
                 self._maybe_store_session_string(account, client)
                 me = await client.get_me()
                 self._update_account_title_from_me(account, me)
@@ -639,6 +654,7 @@ class TelegramManager:
                     item.setdefault("send_plain", False)
                     item.setdefault("send_enabled", True)
                     item.setdefault("session_string", None)
+                    item.setdefault("phone_code_hash", None)
                     item["phone"] = self._normalize_phone(item.get("phone", ""))
                     acc = TelegramAccount(**item)
                     self._accounts[acc.phone] = acc
@@ -781,6 +797,7 @@ class TelegramManager:
                 except Exception:
                     pass
         account.session_string = None
+        account.phone_code_hash = None
         account.is_authorized = False
         self._clear_session_artifacts(phone)
 

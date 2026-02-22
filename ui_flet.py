@@ -117,18 +117,18 @@ def run_flet_app(
                         spacing=6,
                     ),
                 ),
-                ft.Container(
-                    padding=ft.padding.symmetric(horizontal=10, vertical=4),
-                    bgcolor=gray_soft,
-                    border_radius=12,
-                    content=ft.Row(
-                        [
-                            ft.Icon(ft.Icons.ROCKET_LAUNCH_OUTLINED, size=18, color=accent),
-                            ft.Text("Низкая задержка", size=14, weight=ft.FontWeight.W_500, color=gray_text),
-                        ],
-                        spacing=6,
-                    ),
-                ),
+                # ft.Container(
+                #     padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                #     bgcolor=gray_soft,
+                #     border_radius=12,
+                #     content=ft.Row(
+                #         [
+                #             ft.Icon(ft.Icons.ROCKET_LAUNCH_OUTLINED, size=18, color=accent),
+                #             ft.Text("Низкая задержка", size=14, weight=ft.FontWeight.W_500, color=gray_text),
+                #         ],
+                #         spacing=6,
+                #     ),
+                # ),
                 ft.Container(expand=1),
                 ft.Row([auto_scroll_switch, clear_button], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ],
@@ -759,7 +759,6 @@ def _telegram_tab(
                 accounts_column.controls.append(_account_card(acc))
                 if acc.is_authorized and not (acc.title or "").strip():
                     needs_title_sync = True
-            set_state("готово" if accounts else "нет аккаунтов")
             _safe_update(page)
             if needs_title_sync:
                 _sync_missing_titles_async()
@@ -942,7 +941,18 @@ def _telegram_tab(
     if show_accounts:
         content_controls.extend(
             [
-                ft.Text("Аккаунты", size=16, weight=ft.FontWeight.W_600, color=text_color),
+                ft.Row(
+                    [
+                        ft.Text("Аккаунты", size=16, weight=ft.FontWeight.W_600, color=text_color, expand=1),
+                        ft.TextButton(
+                            content="Обновить",
+                            icon=ft.Icons.REFRESH,
+                            on_click=lambda _=None: refresh_accounts(),
+                        ),
+                    ],
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
                 ft.Container(
                     expand=True,
                     bgcolor="#0f131b",
