@@ -22,6 +22,45 @@ def _safe_update(page: ft.Page) -> bool:
         raise
 
 
+def _copy_to_clipboard(page: ft.Page, text: str, preview: str | None = None) -> bool:
+    """Copy text via Flet Clipboard service (compatible with Flet 0.80+)."""
+    # Backward compatibility for older Flet versions.
+    if hasattr(page, "set_clipboard"):
+        try:
+            page.set_clipboard(text)
+            _show_copy_animation(page, preview or text)
+            return True
+        except Exception:
+            return False
+
+    try:
+        clipboard_service = None
+        for service in page.services:
+            if isinstance(service, ft.Clipboard):
+                clipboard_service = service
+                break
+        if clipboard_service is None:
+            clipboard_service = ft.Clipboard()
+            page.services.append(clipboard_service)
+            _safe_update(page)
+    except Exception:
+        return False
+
+    async def _copy_async() -> None:
+        try:
+            await clipboard_service.set(text)
+            _show_copy_animation(page, preview or text)
+        except Exception:
+            page.snack_bar = ft.SnackBar(ft.Text("Не удалось скопировать"), open=True, bgcolor="#ef4444")
+            _safe_update(page)
+
+    try:
+        page.run_task(_copy_async)
+        return True
+    except Exception:
+        return False
+
+
 def run_flet_app(
     manager: TwitchClientManager,
     tg_manager: TelegramManager,
@@ -197,14 +236,6 @@ def run_flet_app(
                     return False
             return True
 
-        def render_messages(refresh_ui: bool = True) -> None:
-            if not alive:
-                return
-            filtered = [_chat_row(m, page) for m in messages if passes_filters(m)]
-            chat_list.controls = filtered
-            if refresh_ui:
-                _safe_update(page)
-
         def refresh_nick_list() -> None:
             rows: list[ft.Control] = []
             for name in nick_list:
@@ -296,7 +327,6 @@ def run_flet_app(
             }
             relay.update_filters(filters_payload)
             _schedule_filters_save(filters_payload)
-            render_messages()
 
         filter_name = ft.TextField(
             label="Фильтр по нику (строка)",
@@ -516,18 +546,22 @@ def run_flet_app(
         pump_task = None
         max_messages = 400
         max_console = 500
+        shown_history: list[bool] = []
 
         def handle_message(msg: dict) -> bool:
             ui_changed = False
             if msg.get("type") == "chat":
+                show_in_chat = passes_filters(msg)
                 messages.append(msg)
-                dropped_msg = None
+                shown_history.append(show_in_chat)
+                dropped_was_shown = None
                 if len(messages) > max_messages:
-                    dropped_msg = messages.pop(0)
-                if dropped_msg and passes_filters(dropped_msg) and chat_list.controls:
+                    messages.pop(0)
+                    dropped_was_shown = shown_history.pop(0)
+                if dropped_was_shown and chat_list.controls:
                     del chat_list.controls[0]
                     ui_changed = True
-                if passes_filters(msg):
+                if show_in_chat:
                     chat_list.controls.append(_chat_row(msg, page))
                     ui_changed = True
             else:
@@ -624,6 +658,12 @@ def _telegram_tab(
     state_label = ft.Text("Статус: готово", color=text_color, size=13, weight=ft.FontWeight.W_600)
 
     accounts_column = ft.Column(spacing=12, expand=True)
+    bulk_send_guard = {"syncing": False}
+    bulk_send_switch = ft.Switch(
+        label="Отправлять для всех аккаунтов",
+        value=True,
+        tooltip="Включает или отключает отправку сразу у всех аккаунтов",
+    )
     title_sync_state = {"running": False}
 
     def set_state(text: str, color: str | None = None) -> None:
@@ -744,15 +784,45 @@ def _telegram_tab(
             ),
         )
 
+    def _sync_bulk_send_switch(accounts: list) -> None:
+        bulk_send_guard["syncing"] = True
+        try:
+            has_accounts = bool(accounts)
+            bulk_send_switch.disabled = not has_accounts
+            bulk_send_switch.value = all(acc.send_enabled for acc in accounts) if has_accounts else False
+        finally:
+            bulk_send_guard["syncing"] = False
+
+    def _toggle_bulk_send(value: bool) -> None:
+        def task() -> None:
+            try:
+                for acc in tg_manager.list_accounts():
+                    tg_manager.update_account(acc.phone, send_enabled=value)
+                show_snack(f"Отправка {'вкл' if value else 'выкл'} для всех аккаунтов")
+            except Exception as exc:  # pragma: no cover
+                show_snack(str(exc), color="#ef4444")
+            refresh_accounts()
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _on_bulk_send_change(e: ft.ControlEvent) -> None:
+        if bulk_send_guard["syncing"]:
+            return
+        _toggle_bulk_send(bool(e.control.value))
+
+    bulk_send_switch.on_change = _on_bulk_send_change
+
     def refresh_accounts() -> None:
         def _render() -> None:
             accounts_column.controls.clear()
             try:
                 accounts = tg_manager.list_accounts()
             except Exception as exc:  # pragma: no cover
+                _sync_bulk_send_switch([])
                 accounts_column.controls.append(ft.Text(f"Ошибка: {exc}", color="red"))
                 _safe_update(page)
                 return
+            _sync_bulk_send_switch(accounts)
             if not accounts:
                 accounts_column.controls.append(ft.Text("Нет аккаунтов", color=muted_color))
             needs_title_sync = False
@@ -945,6 +1015,7 @@ def _telegram_tab(
                 ft.Row(
                     [
                         ft.Text("Аккаунты", size=16, weight=ft.FontWeight.W_600, color=text_color, expand=1),
+                        bulk_send_switch,
                         ft.TextButton(
                             content="Обновить",
                             icon=ft.Icons.REFRESH,
@@ -1001,44 +1072,45 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
     if is_sub:
         badge_row.append(ft.Container(padding=3, bgcolor="#111827", border_radius=4, content=ft.Text("Саб", size=10)))
 
-    def copy_word(word: str) -> None:
-        try:
-            page.set_clipboard(word)
-            _show_copy_animation(page, word)
-        except Exception:
-            pass
+    async def _flash_word(chip: ft.Container) -> None:
+        chip.bgcolor = "#1f2b3f"
+        chip.scale = 1.05
+        _safe_update(page)
+        await asyncio.sleep(0.18)
+        chip.bgcolor = "#00000000"
+        chip.scale = 1.0
+        _safe_update(page)
+
+    def copy_word(word: str, chip: ft.Container) -> None:
+        page.run_task(_flash_word, chip)
+        if not _copy_to_clipboard(page, word, word):
+            page.snack_bar = ft.SnackBar(ft.Text("Не удалось скопировать"), open=True, bgcolor="#ef4444")
+            _safe_update(page)
 
     words = [w for w in text.split() if w]
-    word_controls = []
+    word_controls: list[ft.Control] = []
     for w in words:
         if not w:
             continue
-        word_controls.append(
-            ft.GestureDetector(
-                on_tap=lambda e, ww=w: copy_word(ww),
-                content=ft.Text(
-                    w,
-                    size=13,
-                    color="#f1f5f9",
-                    weight=ft.FontWeight.W_400,
-                ),
-            )
+        chip = ft.Container(
+            content=ft.Text(
+                w,
+                size=13,
+                color="#f1f5f9",
+                weight=ft.FontWeight.W_400,
+            ),
+            padding=ft.padding.symmetric(horizontal=2, vertical=1),
+            border_radius=6,
+            bgcolor="#00000000",
+            ink=True,
+            ink_color="#1FFFFFFF",
+            animate=140,
+            animate_scale=140,
+            scale=1.0,
+            tooltip="Копировать слово",
         )
-
-    rows: list[ft.Row] = []
-    current: list[ft.Control] = []
-    char_limit = 60
-    char_count = 0
-    for ctrl, w in zip(word_controls, words):
-        wlen = len(w) + 1
-        if char_count + wlen > char_limit and current:
-            rows.append(ft.Row(current, spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER))
-            current = []
-            char_count = 0
-        current.append(ctrl)
-        char_count += wlen
-    if current:
-        rows.append(ft.Row(current, spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        chip.on_click = lambda e, ww=w, cc=chip: copy_word(ww, cc)
+        word_controls.append(chip)
 
     return ft.Container(
         bgcolor="#171a21",
@@ -1058,7 +1130,13 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
                     spacing=6,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
-                ft.Column(rows, spacing=4, tight=True),
+                ft.Row(
+                    word_controls,
+                    spacing=4,
+                    run_spacing=4,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
             ],
             spacing=4,
         ),
@@ -1096,10 +1174,7 @@ def _copy_console(console_texts: list[str], page: ft.Page) -> None:
         page.snack_bar = ft.SnackBar(ft.Text("Нет логов для копирования"), open=True)
         _safe_update(page)
         return
-    try:
-        page.set_clipboard(text)
-        _show_copy_animation(page, "Логи скопированы")
-    except Exception:
+    if not _copy_to_clipboard(page, text, "Логи скопированы"):
         page.snack_bar = ft.SnackBar(ft.Text("Не удалось скопировать"), open=True, bgcolor="#ef4444")
         _safe_update(page)
 
