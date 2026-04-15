@@ -1,7 +1,8 @@
 import asyncio
 import queue
 import threading
-from datetime import datetime
+from collections.abc import Callable
+from datetime import datetime, timezone
 
 import flet as ft
 
@@ -22,43 +23,62 @@ def _safe_update(page: ft.Page) -> bool:
         raise
 
 
+def _ensure_clipboard_service(page: ft.Page) -> tuple[ft.Clipboard, bool]:
+    for service in page.services:
+        if isinstance(service, ft.Clipboard):
+            return service, False
+
+    clipboard = ft.Clipboard()
+    page.services.append(clipboard)
+    return clipboard, True
+
+
 def _copy_to_clipboard(page: ft.Page, text: str, preview: str | None = None) -> bool:
     """Copy text via Flet Clipboard service (compatible with Flet 0.80+)."""
-    # Backward compatibility for older Flet versions.
     if hasattr(page, "set_clipboard"):
         try:
             page.set_clipboard(text)
             _show_copy_animation(page, preview or text)
             return True
         except Exception:
-            return False
+            pass
 
     try:
-        clipboard_service = None
-        for service in page.services:
-            if isinstance(service, ft.Clipboard):
-                clipboard_service = service
-                break
-        if clipboard_service is None:
-            clipboard_service = ft.Clipboard()
-            page.services.append(clipboard_service)
+        clipboard_service, service_created = _ensure_clipboard_service(page)
+        if service_created:
             _safe_update(page)
     except Exception:
         return False
 
     async def _copy_async() -> None:
         try:
+            if service_created:
+                await asyncio.sleep(0.05)
             await clipboard_service.set(text)
             _show_copy_animation(page, preview or text)
         except Exception:
-            page.snack_bar = ft.SnackBar(ft.Text("Не удалось скопировать"), open=True, bgcolor="#ef4444")
-            _safe_update(page)
+            _show_snackbar(page, "Не удалось скопировать", color="#ef4444")
 
     try:
         page.run_task(_copy_async)
         return True
     except Exception:
         return False
+
+
+def _show_snackbar(page: ft.Page, text: str, color: str | None = None) -> None:
+    def _show() -> None:
+        try:
+            page.show_dialog(ft.SnackBar(content=text, bgcolor=color))
+        except RuntimeError as exc:
+            if "destroyed session" in str(exc).lower():
+                return
+            raise
+
+    try:
+        page.loop.call_soon_threadsafe(_show)
+    except Exception:
+        _show()
 
 
 def run_flet_app(
@@ -101,11 +121,20 @@ def run_flet_app(
             use_material3=True,
         )
         page.bgcolor = gray_bg
+        try:
+            _ensure_clipboard_service(page)
+        except Exception:
+            pass
 
         chat_list = ft.ListView(expand=1, spacing=8, auto_scroll=True)
         console_list = ft.ListView(expand=1, spacing=6, auto_scroll=True)
         console_texts: list[str] = []
         messages: list[dict] = []
+        shown_history: list[bool] = []
+        max_messages = 400
+        max_console = 500
+        msg_queue: queue.Queue | None = None
+        pump_task = None
         auto_scroll_switch = ft.Switch(
             value=True,
             label="Автопрокрутка",
@@ -125,7 +154,7 @@ def run_flet_app(
         port_field = ft.TextField(label="IRC порт", value=str(initial.irc_port), dense=True)
         ssl_switch = ft.Switch(label="SSL", value=initial.use_ssl)
 
-        header_channel_text = ft.Text(f"# {initial.channel}", weight=ft.FontWeight.W_700, size=22, color=gray_text)
+        header_channel_text = ft.Text(f"{initial.channel}", weight=ft.FontWeight.W_700, size=22, color=gray_text)
         header_nick_text = ft.Text(initial.nickname or "?", size=14, weight=ft.FontWeight.W_600, color=gray_text)
 
         def clear_chat(_=None) -> None:
@@ -283,24 +312,6 @@ def run_flet_app(
             nick_list_lower.discard(name.lower())
             refresh_nick_list()
             push_filters()
-
-        def _toggle_all_send(value: bool) -> None:
-            try:
-                for acc in tg_manager.list_accounts():
-                    tg_manager.update_account(acc.phone, send_enabled=value)
-                show_snack(f"Отправка {'вкл' if value else 'выкл'} для всех")
-            except Exception as exc:  # pragma: no cover
-                show_snack(str(exc), color="#ef4444")
-            refresh_accounts()
-
-        def _toggle_all_plain(value: bool) -> None:
-            try:
-                for acc in tg_manager.list_accounts():
-                    tg_manager.update_account(acc.phone, send_plain=value)
-                show_snack(f"Чистый текст {'вкл' if value else 'выкл'} для всех")
-            except Exception as exc:  # pragma: no cover
-                show_snack(str(exc), color="#ef4444")
-            refresh_accounts()
 
         def _save_filters(payload: dict) -> None:
             config_store.config.setdefault("ui", {}).setdefault("filters", {}).update(payload)
@@ -543,10 +554,8 @@ def run_flet_app(
         _safe_update(page)
 
         msg_queue = manager.bus.subscribe()
-        pump_task = None
-        max_messages = 400
-        max_console = 500
-        shown_history: list[bool] = []
+        max_batch_size = 250
+        queue_wait_timeout = 0.1
 
         def handle_message(msg: dict) -> bool:
             ui_changed = False
@@ -567,7 +576,7 @@ def run_flet_app(
             else:
                 text = msg.get("message", "Событие")
                 console_texts.append(text)
-                console_list.controls.append(_status_row(text))
+                console_list.controls.append(_status_row(text, msg.get("timestamp")))
                 if len(console_list.controls) > max_console:
                     del console_list.controls[0]
                 if len(console_texts) > max_console:
@@ -578,15 +587,18 @@ def run_flet_app(
 
         async def pump_queue_async() -> None:
             while alive:
-                batch: list[dict] = []
-                for _ in range(100):
+                try:
+                    first_msg = await asyncio.to_thread(msg_queue.get, True, queue_wait_timeout)
+                except queue.Empty:
+                    continue
+
+                batch: list[dict] = [first_msg]
+                for _ in range(max_batch_size - 1):
                     try:
                         batch.append(msg_queue.get_nowait())
                     except queue.Empty:
                         break
-                if not batch:
-                    await asyncio.sleep(0.05)
-                    continue
+
                 needs_update = False
                 for msg in batch:
                     if handle_message(msg):
@@ -628,11 +640,10 @@ def _telegram_tab(
     show_auth: bool = True,
     show_accounts: bool = True,
 ) -> ft.Control:
-    def post_ui(fn) -> None:
+    def post_ui(fn: Callable[[], None]) -> None:
         try:
-            page.invoke_later(fn)
+            page.loop.call_soon_threadsafe(fn)
         except Exception:
-            # Fallback if invoke_later is unavailable.
             fn()
 
     api_id_field = ft.TextField(label="API ID", dense=True)
@@ -692,7 +703,7 @@ def _telegram_tab(
     def show_snack(text: str, color: str | None = None) -> None:
         def _do() -> None:
             status_text.value = text
-            page.snack_bar = ft.SnackBar(ft.Text(text), open=True, bgcolor=color)
+            _show_snackbar(page, text, color=color)
             _safe_update(page)
 
         post_ui(_do)
@@ -805,7 +816,7 @@ def _telegram_tab(
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _on_bulk_send_change(e: ft.ControlEvent) -> None:
+    def _on_bulk_send_change(e: ft.Event[ft.Switch]) -> None:
         if bulk_send_guard["syncing"]:
             return
         _toggle_bulk_send(bool(e.control.value))
@@ -1084,8 +1095,7 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
     def copy_word(word: str, chip: ft.Container) -> None:
         page.run_task(_flash_word, chip)
         if not _copy_to_clipboard(page, word, word):
-            page.snack_bar = ft.SnackBar(ft.Text("Не удалось скопировать"), open=True, bgcolor="#ef4444")
-            _safe_update(page)
+            _show_snackbar(page, "Не удалось скопировать", color="#ef4444")
 
     words = [w for w in text.split() if w]
     word_controls: list[ft.Control] = []
@@ -1143,7 +1153,7 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
     )
 
 
-def _status_row(message: str) -> ft.Container:
+def _status_row(message: str, ts: str | None = None) -> ft.Container:
     return ft.Container(
         bgcolor="#171a21",
         border_radius=10,
@@ -1152,7 +1162,7 @@ def _status_row(message: str) -> ft.Container:
             [
                 ft.Icon(ft.Icons.BOLT, color="#d1d5db", size=18),
                 ft.Text(message, color="#f1f5f9", size=13, expand=True),
-                ft.Text(_fmt_time(datetime.utcnow().isoformat()), size=11, color="#9ca3af"),
+                ft.Text(_fmt_time(ts), size=11, color="#9ca3af"),
             ],
             spacing=8,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -1160,23 +1170,27 @@ def _status_row(message: str) -> ft.Container:
     )
 
 
-def _fmt_time(ts: str) -> str:
+def _fmt_time(ts: str | None) -> str:
     try:
+        if not ts:
+            raise ValueError("empty timestamp")
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            # Existing events may come without timezone, treat them as UTC.
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone()
     except Exception:
-        dt = datetime.utcnow()
+        dt = datetime.now().astimezone()
     return dt.strftime("%H:%M:%S")
 
 
 def _copy_console(console_texts: list[str], page: ft.Page) -> None:
     text = "\n".join(console_texts).strip()
     if not text:
-        page.snack_bar = ft.SnackBar(ft.Text("Нет логов для копирования"), open=True)
-        _safe_update(page)
+        _show_snackbar(page, "Нет логов для копирования")
         return
     if not _copy_to_clipboard(page, text, "Логи скопированы"):
-        page.snack_bar = ft.SnackBar(ft.Text("Не удалось скопировать"), open=True, bgcolor="#ef4444")
-        _safe_update(page)
+        _show_snackbar(page, "Не удалось скопировать", color="#ef4444")
 
 
 def _show_copy_animation(page: ft.Page, text: str) -> None:
@@ -1236,8 +1250,7 @@ def _apply_settings(
     try:
         irc_port = int(port_field.value.strip()) if port_field.value.strip() else 6697
     except ValueError:
-        page.snack_bar = ft.SnackBar(ft.Text("Порт должен быть числом"), open=True, bgcolor="#ef4444")
-        _safe_update(page)
+        _show_snackbar(page, "Порт должен быть числом", color="#ef4444")
         return
 
     new_settings = build_settings(
@@ -1257,7 +1270,7 @@ def _apply_settings(
     port_field.value = str(new_settings.irc_port)
     ssl_switch.value = new_settings.use_ssl
     header_nick_text.value = new_settings.nickname
-    header_channel_text.value = f"# {new_settings.channel}"
+    header_channel_text.value = f"{new_settings.channel}"
 
     def do_restart() -> None:
         manager.restart(new_settings)
@@ -1265,7 +1278,7 @@ def _apply_settings(
     threading.Thread(target=do_restart, daemon=True).start()
     console_list.controls.append(_status_row(f"Переподключение к #{new_settings.channel}..."))
     console_list.auto_scroll = True
-    page.snack_bar = ft.SnackBar(ft.Text("Параметры применены, идёт подключение"), open=True)
+    _show_snackbar(page, "Параметры применены, идёт подключение")
     _safe_update(page)
     # Persist Twitch settings to config
     config_store.config.setdefault("twitch", {}).update(
@@ -1286,7 +1299,7 @@ def _disconnect(manager: TwitchClientManager, console_list: ft.ListView, page: f
         manager.shutdown()
         console_list.controls.append(_status_row("Отключено от Twitch"))
         console_list.auto_scroll = True
-        page.snack_bar = ft.SnackBar(ft.Text("Отключено"), open=True)
+        _show_snackbar(page, "Отключено")
         _safe_update(page)
 
     threading.Thread(target=task, daemon=True).start()
