@@ -35,9 +35,10 @@ def _ensure_clipboard_service(page: ft.Page) -> tuple[ft.Clipboard, bool]:
 
 def _copy_to_clipboard(page: ft.Page, text: str, preview: str | None = None) -> bool:
     """Copy text via Flet Clipboard service (compatible with Flet 0.80+)."""
-    if hasattr(page, "set_clipboard"):
+    set_clipboard = getattr(page, "set_clipboard", None)
+    if callable(set_clipboard):
         try:
-            page.set_clipboard(text)
+            set_clipboard(text)
             _show_copy_animation(page, preview or text)
             return True
         except Exception:
@@ -126,7 +127,7 @@ def run_flet_app(
         except Exception:
             pass
 
-        chat_list = ft.ListView(expand=1, spacing=8, auto_scroll=True)
+        chat_list = ft.ListView(expand=1, spacing=8, auto_scroll=False, build_controls_on_demand=False)
         console_list = ft.ListView(expand=1, spacing=6, auto_scroll=True)
         console_texts: list[str] = []
         messages: list[dict] = []
@@ -171,7 +172,7 @@ def run_flet_app(
         )
 
         header = ft.Row(
-            [
+            controls=[
                 ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, color=accent, size=28),
                 header_channel_text,
                 ft.Container(
@@ -179,7 +180,7 @@ def run_flet_app(
                     bgcolor=gray_soft,
                     border_radius=12,
                     content=ft.Row(
-                        [
+                        controls=[
                             ft.Icon(ft.Icons.PERSON, size=18, color=accent),
                             header_nick_text,
                         ],
@@ -199,7 +200,11 @@ def run_flet_app(
                 #     ),
                 # ),
                 ft.Container(expand=1),
-                ft.Row([auto_scroll_switch, clear_button], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Row(
+                    controls=[auto_scroll_switch, clear_button],
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
             ],
             alignment=ft.MainAxisAlignment.START,
             spacing=12,
@@ -212,9 +217,9 @@ def run_flet_app(
                 bgcolor=gray_panel,
                 border=ft.border.all(1, gray_border),
                 content=ft.Column(
-                    [
+                    controls=[
                         ft.Row(
-                            [ft.Text("Поток сообщений", size=18, weight=ft.FontWeight.W_700, color=gray_text)],
+                            controls=[ft.Text("Поток сообщений", size=18, weight=ft.FontWeight.W_700, color=gray_text)],
                             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         ),
                         chat_list,
@@ -274,7 +279,7 @@ def run_flet_app(
                         border_radius=8,
                         padding=6,
                         content=ft.Row(
-                            [
+                            controls=[
                                 ft.Text(name, color=gray_text),
                                 ft.IconButton(
                                     icon=ft.Icons.CLOSE,
@@ -381,11 +386,11 @@ def run_flet_app(
                 bgcolor=gray_panel,
                 border=ft.border.all(1, gray_border),
                 content=ft.Column(
-                    [
+                    controls=[
                         ft.Text("Фильтрация сообщений", size=18, weight=ft.FontWeight.W_700, color=gray_text),
                         filter_name,
                         ft.Row(
-                            [
+                            controls=[
                                 nick_input,
                                 ft.ElevatedButton(
                                     content="Добавить ник",
@@ -404,9 +409,9 @@ def run_flet_app(
                             padding=8,
                             content=nick_list_view,
                         ),
-                        ft.Row([only_mod, only_owner, only_vip, only_sub, hide_bots], spacing=12),
+                        ft.Row(controls=[only_mod, only_owner, only_vip, only_sub, hide_bots], spacing=12),
                         ft.Row(
-                            [
+                            controls=[
                                 ft.ElevatedButton(
                                     content="Сбросить фильтры",
                                     icon=ft.Icons.RESTART_ALT,
@@ -429,17 +434,17 @@ def run_flet_app(
                 bgcolor=gray_panel,
                 border=ft.border.all(1, gray_border),
                 content=ft.Column(
-                    [
+                    controls=[
                         ft.Text("Подключение", size=18, weight=ft.FontWeight.W_700, color=gray_text),
-                        ft.Row([nick_field, channel_field], spacing=12),
-                        ft.Row([token_field], spacing=12),
+                        ft.Row(controls=[nick_field, channel_field], spacing=12),
+                        ft.Row(controls=[token_field], spacing=12),
                         ft.Row(
-                            [host_field, port_field, ssl_switch],
+                            controls=[host_field, port_field, ssl_switch],
                             spacing=12,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
                         ft.Row(
-                            [
+                            controls=[
                                 ft.ElevatedButton(
                                     content="Подключить / Переподключить",
                                     icon=ft.Icons.SYNC,
@@ -481,9 +486,9 @@ def run_flet_app(
                 bgcolor=gray_panel,
                 border=ft.border.all(1, gray_border),
                 content=ft.Column(
-                    [
+                    controls=[
                         ft.Row(
-                            [
+                            controls=[
                                 ft.Text("Логи / статус", size=18, weight=ft.FontWeight.W_700, color=gray_text, expand=1),
                                 ft.TextButton(
                                     content="Копировать все",
@@ -556,8 +561,10 @@ def run_flet_app(
         msg_queue = manager.bus.subscribe()
         max_batch_size = 250
         queue_wait_timeout = 0.1
+        needs_chat_jump = False
 
         def handle_message(msg: dict) -> bool:
+            nonlocal needs_chat_jump
             ui_changed = False
             if msg.get("type") == "chat":
                 show_in_chat = passes_filters(msg)
@@ -572,6 +579,8 @@ def run_flet_app(
                     ui_changed = True
                 if show_in_chat:
                     chat_list.controls.append(_chat_row(msg, page))
+                    if auto_scroll_switch.value:
+                        needs_chat_jump = True
                     ui_changed = True
             else:
                 text = msg.get("message", "Событие")
@@ -586,6 +595,7 @@ def run_flet_app(
             return ui_changed
 
         async def pump_queue_async() -> None:
+            nonlocal needs_chat_jump
             while alive:
                 try:
                     first_msg = await asyncio.to_thread(msg_queue.get, True, queue_wait_timeout)
@@ -605,6 +615,9 @@ def run_flet_app(
                         needs_update = True
                 if needs_update:
                     _safe_update(page)
+                    if needs_chat_jump:
+                        needs_chat_jump = False
+                        await _scroll_list_to_end(chat_list)
                 await asyncio.sleep(0)
 
         pump_task = page.run_task(pump_queue_async)
@@ -625,9 +638,22 @@ def run_flet_app(
     ft.app(target=app, view=ft.AppView.FLET_APP)
 
 
+async def _scroll_list_to_end(list_view: ft.ListView) -> None:
+    try:
+        await asyncio.sleep(0)
+        await list_view.scroll_to(offset=-1, duration=0)
+    except RuntimeError as exc:
+        if "destroyed session" in str(exc).lower():
+            return
+        raise
+    except Exception:
+        return
+
+
 def _set_autoscroll(list_view: ft.ListView, value: bool, page: ft.Page) -> None:
-    list_view.auto_scroll = value
     _safe_update(page)
+    if value:
+        page.run_task(_scroll_list_to_end, list_view)
 
 
 def _telegram_tab(
@@ -771,9 +797,9 @@ def _telegram_tab(
             border_radius=12,
             border=ft.border.all(1, border_color),
             content=ft.Column(
-                [
+                controls=[
                     ft.Row(
-                        [
+                        controls=[
                             ft.Text(account_title, weight=ft.FontWeight.W_600, color=text_color),
                             ft.Text(status, color=muted_color, size=12),
                         ],
@@ -781,15 +807,15 @@ def _telegram_tab(
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     ft.Row(
-                        [chat_field_local, chat_type_local],
+                        controls=[chat_field_local, chat_type_local],
                         spacing=10,
                     ),
                     ft.Row(
-                        [send_switch_local, send_plain_switch],
+                        controls=[send_switch_local, send_plain_switch],
                         spacing=10,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    ft.Row([delete_btn], spacing=8, alignment=ft.MainAxisAlignment.END),
+                    ft.Row(controls=[delete_btn], spacing=8, alignment=ft.MainAxisAlignment.END),
                 ],
                 spacing=8,
             ),
@@ -988,7 +1014,7 @@ def _telegram_tab(
     if show_accounts:
         refresh_accounts()
 
-    content_controls = []
+    content_controls: list[ft.Control] = []
     if show_auth:
         content_controls.extend(
             [
@@ -998,12 +1024,12 @@ def _telegram_tab(
                     color=muted_color,
                 ),
                 info_text,
-                ft.Row([api_id_field, api_hash_field], spacing=12),
-                ft.Row([phone_field, chat_id_field], spacing=12),
-                ft.Row([code_field, password_field], spacing=12),
+                ft.Row(controls=[api_id_field, api_hash_field], spacing=12),
+                ft.Row(controls=[phone_field, chat_id_field], spacing=12),
+                ft.Row(controls=[code_field, password_field], spacing=12),
                 session_field,
                 ft.Row(
-                    [
+                    controls=[
                         ft.ElevatedButton(content="Отправить код", icon=ft.Icons.SMS, on_click=request_code),
                         ft.ElevatedButton(content="Подтвердить код", icon=ft.Icons.CHECK, on_click=confirm_code),
                         ft.ElevatedButton(
@@ -1024,7 +1050,7 @@ def _telegram_tab(
         content_controls.extend(
             [
                 ft.Row(
-                    [
+                    controls=[
                         ft.Text("Аккаунты", size=16, weight=ft.FontWeight.W_600, color=text_color, expand=1),
                         bulk_send_switch,
                         ft.TextButton(
@@ -1043,7 +1069,7 @@ def _telegram_tab(
                     border=ft.border.all(1, border_color),
                     padding=10,
                     content=ft.Column(
-                        [ft.Container(content=accounts_column, expand=True)],
+                        controls=[ft.Container(content=accounts_column, expand=True)],
                         expand=True,
                         spacing=0,
                         scroll=ft.ScrollMode.ALWAYS,
@@ -1058,7 +1084,7 @@ def _telegram_tab(
         border_radius=16,
         bgcolor=panel_color,
         border=ft.border.all(1, border_color),
-        content=ft.Column(content_controls, spacing=12, expand=True),
+        content=ft.Column(controls=content_controls, spacing=12, expand=True),
     )
 
 
@@ -1073,7 +1099,7 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
     is_vip = msg.get("is_vip")
     is_sub = msg.get("is_sub")
 
-    badge_row = []
+    badge_row: list[ft.Control] = []
     if is_owner:
         badge_row.append(ft.Container(padding=3, bgcolor="#111827", border_radius=4, content=ft.Text("Владелец", size=10)))
     if is_mod and not is_owner:
@@ -1128,11 +1154,11 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
         padding=8,
         border=ft.border.all(1, "#12FFFFFF"),
         content=ft.Column(
-            [
+            controls=[
                 ft.Row(
-                    [
+                    controls=[
                         ft.Text(user, weight=ft.FontWeight.W_700, color=color, size=13),
-                        ft.Row(badge_row, spacing=4),
+                        ft.Row(controls=badge_row, spacing=4),
                         ft.Text(f"#{channel}", color="#9ca3af", size=11),
                         ft.Container(expand=1),
                         ft.Text(_fmt_time(ts), size=11, color="#9ca3af"),
@@ -1141,7 +1167,7 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
                 ft.Row(
-                    word_controls,
+                    controls=word_controls,
                     spacing=4,
                     run_spacing=4,
                     wrap=True,
@@ -1159,7 +1185,7 @@ def _status_row(message: str, ts: str | None = None) -> ft.Container:
         border_radius=10,
         padding=10,
         content=ft.Row(
-            [
+            controls=[
                 ft.Icon(ft.Icons.BOLT, color="#d1d5db", size=18),
                 ft.Text(message, color="#f1f5f9", size=13, expand=True),
                 ft.Text(_fmt_time(ts), size=11, color="#9ca3af"),
@@ -1198,7 +1224,7 @@ def _show_copy_animation(page: ft.Page, text: str) -> None:
     preview = text if len(text) <= 60 else text[:57] + "..."
     toast = ft.Container(
         content=ft.Row(
-            [
+            controls=[
                 ft.Icon(ft.Icons.CONTENT_COPY, color="#e5e7eb", size=18),
                 ft.Text(f"Скопировано: {preview}", color="#e5e7eb", size=13, weight=ft.FontWeight.W_600),
             ],
