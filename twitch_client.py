@@ -10,6 +10,10 @@ from config import Settings
 from message_bus import MessageBus
 
 
+class TwitchAuthError(RuntimeError):
+    """Raised when Twitch explicitly rejects IRC authentication."""
+
+
 class TwitchChatClient(threading.Thread):
     """Minimal Twitch IRC client that forwards messages to the message bus."""
 
@@ -24,6 +28,7 @@ class TwitchChatClient(threading.Thread):
         self.bus = bus
         self.stop_event = stop_event or threading.Event()
         self._sock: Optional[socket.socket] = None
+        self._anonymous_attempt = False
 
     def run(self) -> None:
         reconnect_delay = 5
@@ -31,6 +36,10 @@ class TwitchChatClient(threading.Thread):
             try:
                 self._connect()
                 self._listen_loop()
+            except TwitchAuthError as exc:
+                logging.warning("Twitch auth error: %s", exc)
+                self._publish_status(str(exc))
+                break
             except Exception as exc:  # pylint: disable=broad-except
                 logging.warning("Twitch client error: %s", exc)
                 time.sleep(reconnect_delay)
@@ -44,6 +53,8 @@ class TwitchChatClient(threading.Thread):
             self.settings.irc_port,
             self.settings.use_ssl,
         )
+        token = self._format_pass_token(self.settings.oauth_token)
+        self._anonymous_attempt = token is None
         raw_sock = socket.create_connection(
             (self.settings.irc_host, self.settings.irc_port), timeout=20
         )
@@ -54,26 +65,20 @@ class TwitchChatClient(threading.Thread):
         if self.settings.use_ssl:
             context = ssl.create_default_context()
             raw_sock = context.wrap_socket(raw_sock, server_hostname=self.settings.irc_host)
-        raw_sock.settimeout(30)
+        raw_sock.settimeout(8 if self._anonymous_attempt else 30)
         self._sock = raw_sock
 
-        token = self._format_pass_token(self.settings.oauth_token)
-        if token == "oauth:schmoopiie":
-            logging.info(
-                "Используется анонимное подключение (SCHMOOPIIE). Если увидите 'Login authentication failed', укажите реальный OAuth токен."
+        if token:
+            self._send(f"PASS {token}")
+        else:
+            self._publish_status(
+                "OAuth токен не указан, пробую подключиться без авторизации. "
+                "Если Twitch отклонит вход, нужен токен со scope chat:read."
             )
-        self._send(f"PASS {token}")
         self._send(f"NICK {self.settings.nickname}")
         # Ask for tags + membership to receive user badges/roles.
         self._send("CAP REQ :twitch.tv/tags twitch.tv/membership")
         self._send(f"JOIN #{self.settings.channel}")
-        self.bus.publish(
-            {
-                "type": "status",
-                "message": f"Connected to #{self.settings.channel}",
-                "timestamp": self._now_iso(),
-            }
-        )
 
     def _listen_loop(self) -> None:
         buffer = ""
@@ -82,6 +87,8 @@ class TwitchChatClient(threading.Thread):
             try:
                 data = self._sock.recv(4096)
             except socket.timeout:
+                if self._anonymous_attempt:
+                    raise TwitchAuthError(self._auth_error_message())
                 # Keepalive to avoid idle disconnects.
                 self._send("PING :keepalive")
                 continue
@@ -123,6 +130,8 @@ class TwitchChatClient(threading.Thread):
             if cmd_lower == "notice" or " NOTICE " in rest:
                 text = rest.split(" :", 1)[1] if " :" in rest else rest
                 self._publish_status(text)
+                if self._is_auth_failure(text):
+                    raise TwitchAuthError(self._auth_error_message())
                 return
 
             # IRC numerics: show only warnings/errors (4xx/5xx), suppress MOTD/NAMES/etc.
@@ -131,6 +140,8 @@ class TwitchChatClient(threading.Thread):
                     # Include the trailing message after the code.
                     text = rest.split(" :", 1)[1] if " :" in rest else rest
                     self._publish_status(text or rest)
+                    if self._is_auth_failure(text or rest):
+                        raise TwitchAuthError(self._auth_error_message())
                 return
 
         # Ignore everything else to keep console clean.
@@ -213,11 +224,11 @@ class TwitchChatClient(threading.Thread):
         return datetime.now(timezone.utc).isoformat()
 
     @staticmethod
-    def _format_pass_token(raw: Optional[str]) -> str:
-        """Normalize token to Twitch-required 'oauth:' format; fall back to anonymous placeholder."""
+    def _format_pass_token(raw: Optional[str]) -> Optional[str]:
+        """Normalize token to Twitch-required 'oauth:' format; None means anonymous attempt."""
         token = (raw or "").strip()
         if not token or token.upper() == "SCHMOOPIIE":
-            return "oauth:schmoopiie"
+            return None
         if token.lower().startswith("oauth:"):
             # Normalize prefix to lowercase while keeping the actual secret intact.
             return f"oauth:{token.split(':', 1)[1]}"
@@ -225,3 +236,19 @@ class TwitchChatClient(threading.Thread):
 
     def _publish_status(self, message: str) -> None:
         self.bus.publish({"type": "status", "message": message, "timestamp": self._now_iso()})
+
+    def _auth_error_message(self) -> str:
+        if self._format_pass_token(self.settings.oauth_token):
+            return (
+                "Twitch отклонил OAuth токен. Проверьте, что токен не истек, "
+                "имеет scope chat:read и ник совпадает с аккаунтом токена."
+            )
+        return (
+            "Twitch отклонил вход без OAuth токена. "
+            "Для чтения IRC-чата нужен токен со scope chat:read."
+        )
+
+    @staticmethod
+    def _is_auth_failure(message: str) -> bool:
+        text = message.lower()
+        return "login authentication failed" in text or "improperly formatted auth" in text
