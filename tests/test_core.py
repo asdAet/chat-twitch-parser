@@ -120,6 +120,12 @@ class BuildSettingsTests(unittest.TestCase):
         self.assertTrue(settings.nickname.startswith("justinfan"))
         self.assertEqual(settings.channel, "mynick")
 
+    def test_anonymous_nick_uses_digits_only(self) -> None:
+        # Twitch rejects justinfan nicks with letters as "Improperly formatted auth".
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = build_settings(nickname="mynick")
+        self.assertRegex(settings.nickname, r"^justinfan\d+$")
+
     def test_anonymous_without_nick_does_not_use_generated_nick_as_channel(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             settings = build_settings(defaults={"nickname": "your_nickname", "channel": "channel_name"})

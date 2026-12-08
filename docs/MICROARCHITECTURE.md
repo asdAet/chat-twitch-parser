@@ -14,7 +14,17 @@
 | `app/twitch/manager.py` | lifecycle Twitch-клиента (`restart`/`shutdown`) | вызывающий поток, под `Lock` |
 | `app/telegram/relay.py` | подписка на шину → фильтр → `TelegramManager.enqueue_message` | собственный `threading.Thread` |
 | `app/telegram/manager.py` | Telethon: аккаунты, вход, отправка, StringSession, persistence | свой asyncio-loop в daemon-потоке + синхронный API |
-| `app/ui/flet_app.py` | Flet UI, pump сообщений, формы, debounce настроек | Flet event loop |
+| `app/ui/flet_app.py` | composition root: тема, сборка вкладок, запуск pump, cleanup | Flet event loop |
+| `app/ui/theme.py` | палитра `Palette`, page shell, фабрики контролов | Flet event loop |
+| `app/ui/page_ops.py` | единственная точка `page.update`, marshal в loop, snackbar/clipboard/scroll | любой поток (UI-мутации — через `post_ui`) |
+| `app/ui/chat_view.py` | вкладки чата/консоли, буферы `messages`/`shown_history`, строки | Flet event loop |
+| `app/ui/filters_view.py` | фильтр-контролы, nick-list, debounce `config.patch`, snapshot в relay | Flet event loop + Timer |
+| `app/ui/twitch_settings_view.py` | форма Twitch, `build_settings`, restart, `config.patch` | Flet event loop + worker thread |
+| `app/ui/pump.py` | подписка на шину, батчи, вызов `ChatView.handle_message` | Flet event loop |
+| `app/ui/telegram/controller.py` | cross-tab state, операции `tg_manager` в worker threads, debounce карточек | Flet loop + worker threads |
+| `app/ui/telegram/auth_view.py` | форма входа, 2FA, импорт StringSession | Flet event loop |
+| `app/ui/telegram/accounts_view.py` | карточки аккаунтов, bulk switch, refresh | Flet event loop |
+| `app/ui/textfmt.py` | чистые форматтеры времени, ролей и счётчиков | любой |
 | `app/gen_session.py` | отдельный CLI для получения StringSession (`python -m app.gen_session`) | свой процесс |
 
 ## 2. Потоки и владение состоянием
@@ -22,8 +32,8 @@
 ```
 main thread
   └─ Flet event loop (page.update, page.run_task)
-       ├─ pump_queue_async: читает MessageBus subscriber queue
-       ├─ Telegram tab handlers (threading.Thread для блокирующих вызовов)
+       ├─ MessagePump._run: читает MessageBus subscriber queue
+       ├─ TelegramUiController: threading.Thread для блокирующих вызовов
        └─ cleanup() → daemon thread: manager.shutdown(), tg_manager.stop()
 
 Twitch thread (TwitchChatClient)
@@ -40,8 +50,9 @@ Telegram loop thread (asyncio)
 Правила владения:
 
 1. **Flet-дерево контролов** меняется только в Flet event loop. Из рабочих потоков
-   используется `page.loop.call_soon_threadsafe`, `page.run_task` или
-   `_safe_update` (последний — только из loop-потока).
+   используется `page.loop.call_soon_threadsafe` (обёртка `post_ui`),
+   `page.run_task` или `safe_update` из `app/ui/page_ops.py` (последний — только
+   из loop-потока).
 2. **`MessageBus`** — единственная точка передачи между Twitch и UI/релеем.
    Издатель не блокируется: при переполнении очереди подписчика выбрасывается
    самое старое сообщение.
@@ -67,14 +78,14 @@ Twitch IRC
   → _parse_privmsg → dict {type: chat, user, display, ...}
   → MessageBus.publish
   → subscriber queue UI
-  → pump_queue_async (batch до 250)
-  → handle_message: passes_filters → chat_list.controls
-  → _safe_update(page) + scroll_to(offset=-1)
+  → MessagePump._run (batch до 250)
+  → ChatView.handle_message: FiltersView.passes → chat_list.controls
+  → safe_update(page) + scroll_to(offset=-1)
 ```
 
-`messages` и `shown_history` — параллельные списки (до 400). Инвариант:
-`len(messages) == len(shown_history)` и `shown_history[i]` соответствует
-`messages[i]`. `clear_chat` очищает оба списка и контролы.
+`ChatView.messages` и `ChatView.shown_history` — параллельные списки (до 400).
+Инвариант: `len(messages) == len(shown_history)` и `shown_history[i]`
+соответствует `messages[i]`. `ChatView.clear` очищает оба списка и контролы.
 
 ### 3.2. Сообщение Twitch → Telegram
 
@@ -127,7 +138,7 @@ Telegram-клиенте, а не на диске.
 
 | Что | Когда | Механизм |
 | --- | --- | --- |
-| Фильтры | изменение поля/чекбокса | `push_filters` → relay snapshot + `threading.Timer(0.35)` → `config.patch` |
+| Фильтры | изменение поля/чекбокса | `FiltersView.push` → relay snapshot + `threading.Timer(0.35)` → `config.patch` |
 | Карточка аккаунта | изменение чата/флагов | `threading.Timer(0.4)` на телефон → `update_account` |
 | Настройки Twitch | кнопка «Подключить» | `config.patch` сразу после `build_settings` |
 | StringSession | вход/импорт | `_maybe_store_session_string` → `_save_state` |
@@ -213,7 +224,7 @@ snapshot и заменяет его целиком.
 ## 8. Границы расширения
 
 - Новый фильтр: поле в `DEFAULT_FILTERS`, логика в `filters.passes_filters`,
-  контрол в UI и ключ в `push_filters`/`current_filters`.
+  контрол в `FiltersView` и ключ в `FiltersView.current_filters`.
 - Новый канал доставки: подписчик шины + свой поток/loop, без изменения
   Twitch-клиента.
 - Новый тип аккаунта: поле в `TelegramAccount` (загрузка терпима к неизвестным

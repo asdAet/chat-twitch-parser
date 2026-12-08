@@ -39,7 +39,7 @@ Use relative imports inside `app` (`from ..config import Settings`); tests impor
 - Never call `page.update()` from worker threads. Use `page.run_task`, `page.loop.call_soon_threadsafe`, or the existing `_safe_update` / `_show_snackbar` helpers. Flet throws "destroyed session" after window close; that case is already guarded.
 - `TelegramManager` exposes a synchronous public API designed for UI/relay threads; async internals must stay on `self.loop`. Account snapshots crossing to UI come from `list_accounts()` as copies.
 - Telethon sends are serialized per account with `asyncio.Lock`; clients stay on the Telegram loop. `enqueue_message` is bounded (200 in-flight) and never raises into the relay thread.
-- Anonymous Twitch mode normalizes the token to `SCHMOOPIIE` and generates a `justinfan…` nickname in `app/config.build_settings`. The generated nick is never persisted. Real IRC reads require a `chat:read` token.
+- Anonymous Twitch mode normalizes the token to `SCHMOOPIIE` and generates a `justinfan<digits>` nickname in `app/config.build_settings`. Twitch rejects letters after `justinfan` with `Improperly formatted auth`, so the generator stays digits-only. The generated nick is never persisted. Anonymous chat reads need no token; a `chat:read` token is only for reading as an account.
 - Chat filters live only in `app/filters.py` (`passes_filters`); both `app/ui/flet_app.py` and `app/telegram/relay.py` must use it. Add new filter fields to `DEFAULT_FILTERS`, the UI controls, and `current_filters`/`push_filters`.
 
 ## Persistence & secrets

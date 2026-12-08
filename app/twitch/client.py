@@ -98,14 +98,9 @@ class TwitchChatClient(threading.Thread):
 
         if token:
             self._send(f"PASS {token}")
-        else:
-            self._publish_status(
-                "OAuth токен не указан, пробую подключиться без авторизации. "
-                "Если Twitch отклонит вход, нужен токен со scope chat:read."
-            )
         self._send(f"NICK {self.settings.nickname}")
-        # Ask for tags + membership to receive user badges/roles.
-        self._send("CAP REQ :twitch.tv/tags twitch.tv/membership")
+        # Tags carry badges, roles and colors; Twitch dropped the membership CAP.
+        self._send("CAP REQ :twitch.tv/tags")
         self._send(f"JOIN #{self.settings.channel}")
 
     def _listen_loop(self) -> None:
@@ -288,8 +283,8 @@ class TwitchChatClient(threading.Thread):
                 "имеет scope chat:read и ник совпадает с аккаунтом токена."
             )
         return (
-            "Twitch отклонил вход без OAuth токена. "
-            "Для чтения IRC-чата нужен токен со scope chat:read."
+            "Twitch отклонил анонимное подключение. Чат доступен без токена, "
+            "поэтому проверьте название канала и повторите попытку."
         )
 
     @staticmethod

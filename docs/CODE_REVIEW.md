@@ -2,9 +2,10 @@
 
 Дата ревью: 2026-12-07. Область: пакет `app/` (`app/main.py`, `app/config.py`,
 `app/bus.py`, `app/twitch/client.py`, `app/twitch/manager.py`, `app/telegram/manager.py`,
-`app/telegram/relay.py`, `app/ui/flet_app.py`, `app/gen_session.py`), плюс корневой
-`main.py` как entrypoint. Ревью выполнено в режиме read-only, затем все найденные
-проблемы исправлены; ниже отмечено фактическое состояние после правок.
+`app/telegram/relay.py`, `app/ui/` (`flet_app`, `theme`, `page_ops`, `chat_view`,
+`filters_view`, `twitch_settings_view`, `pump`, `telegram/*`, `textfmt`), `app/gen_session.py`),
+плюс корневой `main.py` как entrypoint. Ревью выполнено в режиме read-only, затем все
+найденные проблемы исправлены; ниже отмечено фактическое состояние после правок.
 
 Severity: **Critical** — потеря данных/секретов, **High** — неверное поведение или
 гонки с пользовательским эффектом, **Medium** — деградация/зависания, **Low** —
@@ -50,9 +51,10 @@ Severity: **Critical** — потеря данных/секретов, **High** 
 - Было: `_disconnect()` в отдельном потоке делал `console_list.controls.append` и
   `page.update()`.
 - Исправлено: изменения контролов и `update` переносятся в loop через
-  `page.loop.call_soon_threadsafe` (`app/ui/flet_app.py:1350`). Остановка при закрытии
+  `page.loop.call_soon_threadsafe` (`app/ui/twitch_settings_view.py:218`,
+  `app/ui/page_ops.py:27`). Остановка при закрытии
   окна также вынесена в фоновый поток, чтобы не блокировать event loop на
-  `join`/`result(timeout=10)` (`app/ui/flet_app.py:609`).
+  `join`/`result(timeout=10)` (`app/ui/flet_app.py:101`).
 
 ### H4. Потеря аккаунтов при изменении схемы `accounts.json`
 - Было: `TelegramAccount(**item)` в `try/except: continue`; лишнее поле или
@@ -67,9 +69,19 @@ Severity: **Critical** — потеря данных/секретов, **High** 
   `RuntimeError: dictionary changed size during iteration`, изменения терялись.
 - Исправлено: единый `RLock`, метод `patch()` для частичных обновлений, атомарная
   запись (`app/config.py:154`). UI использует `config_store.patch(...)`
-  (`app/ui/flet_app.py:311`, `app/ui/flet_app.py:1325`).
+  (`app/ui/filters_view.py:111`, `app/ui/twitch_settings_view.py:203`).
 
 ## Medium
+
+### H6. Анонимный ник с буквами → Twitch отвечал `Improperly formatted auth`
+- Было: `_anonymous_nick()` собирал 8 символов из цифр и латинских букв обоих
+  регистров. С таким ником Twitch отклонял анонимный вход NOTICE
+  `Improperly formatted auth`, клиент считал это фатальной ошибкой и отправлял
+  пользователя за OAuth-токеном, хотя публичный чат читается без авторизации.
+- Исправлено: после `justinfan` только цифры (`app/config.py:40`), проверено на
+  живом IRC. Клиент больше не запрашивает удалённый CAP `twitch.tv/membership`,
+  не пишет статус про отсутствующий токен и не требует токен в тексте ошибки
+  анонимного входа (`app/twitch/client.py`).
 
 ### M1. `enqueue_message` мог уронить поток релея
 - Было: проверка `loop.is_closed()` и `run_coroutine_threadsafe` не были
@@ -99,20 +111,20 @@ Severity: **Critical** — потеря данных/секретов, **High** 
 ### M4. Автосохранение карточки аккаунта на каждое нажатие
 - Было: новый поток + полная запись `accounts.json` на каждый символ, исключения
   глотались.
-- Исправлено: debounce 0.4 с на аккаунт (`app/ui/flet_app.py:905`), ошибка показывается в
+- Исправлено: debounce 0.4 с на аккаунт (`app/ui/telegram/controller.py:185`), ошибка показывается в
   UI и логируется, запись атомарная.
 
 ### M5. `clear_chat` не сбрасывал `shown_history`
 - Было: при переполнении истории флаг старого сообщения удалял актуальную строку
   из UI.
 - Исправлено: `shown_history.clear()` вместе с `messages`
-  (`app/ui/flet_app.py:164`).
+  (`app/ui/chat_view.py:99`).
 
 ### M6. Сгенерированный `justinfan…` ник сохранялся в конфиг
 - Было: после анонимного подключения ник попадал в `app_config.json`; при
   следующем входе с токеном он отправлялся как `NICK`, Twitch отклонял вход.
 - Исправлено: в конфиг пишется только реальный ник пользователя, `justinfan…`
-  отбрасывается и при загрузке, и при сохранении (`app/ui/flet_app.py:1325`,
+  отбрасывается и при загрузке, и при сохранении (`app/ui/twitch_settings_view.py:203`,
   `app/config.py:73`). При токене без ника теперь явная ошибка.
 
 ### M7. SSL и переменные окружения игнорировались при старте
@@ -127,7 +139,7 @@ Severity: **Critical** — потеря данных/секретов, **High** 
 - Было: синхронные `manager.shutdown()` + `tg_manager.stop()` до ~19 с, релей не
   останавливался до возврата из Flet.
 - Исправлено: `relay.stop()` вызывается сразу, тяжёлый shutdown уходит в
-  daemon-поток (`app/ui/flet_app.py:609`).
+  daemon-поток (`app/ui/flet_app.py:101`).
 
 ### M9. Ветка «Повреждена сессия» была недостижима
 - Было: проверялось `ValueError("Повреждена сессия")`, которое нигде не
@@ -151,8 +163,9 @@ Severity: **Critical** — потеря данных/секретов, **High** 
 ### M12. Аккаунты не обновлялись во второй вкладке Telegram
 - Было: вкладки «Телеграм» и «Аккаунты» имели независимые колонки и
   `refresh_accounts`; после входа список во второй вкладке оставался пустым.
-- Исправлено: общий `shared`-словарь с реестром refresher-колбэков и общим
-  флагом синхронизации заголовков (`app/ui/flet_app.py:664`, `app/ui/flet_app.py:864`).
+- Исправлено: общий `TelegramUiController` с реестром refresher-колбэков и общим
+  флагом синхронизации заголовков (`app/ui/telegram/controller.py:31`,
+  `app/ui/telegram/accounts_view.py:30`).
 
 ### M13. Таймаут сокета в анонимном режиме трактовался как отказ авторизации
 - Было: `socket.timeout` → `TwitchAuthError` → клиент останавливался навсегда.
@@ -178,7 +191,7 @@ Severity: **Critical** — потеря данных/секретов, **High** 
   совпадению ника с каналом (`app/twitch/client.py:185`).
 - `list_accounts` отдаёт копии `dataclasses.replace`, UI не читает поля, которые
   мутирует loop (`app/telegram/manager.py:123`).
-- `session_field` скрыт как пароль (`app/ui/flet_app.py:664`).
+- `session_field` скрыт как пароль (`app/ui/telegram/auth_view.py:30`).
 - Телефоны больше не пишутся в INFO-лог: статусы логируются на DEBUG
   (`app/telegram/manager.py:807`).
 - `AppConfigStore.load` сохраняет битый файл как `.corrupt` (`app/config.py:154`).
@@ -189,7 +202,8 @@ Severity: **Critical** — потеря данных/секретов, **High** 
 - Совместимость с Flet 1.x: `ft.run(...)` вместо удалённого `ft.app`,
   `ft.FilledButton` вместо `ElevatedButton`, `ft.Padding/Margin/Border` вместо
   модулей `ft.padding/margin/border`, `ft.DropdownOption` вместо
-  `ft.dropdown.Option` (`app/ui/flet_app.py`).
+  `ft.dropdown.Option` (`app/ui/theme.py`, `app/ui/telegram/accounts_view.py`,
+  `app/ui/flet_app.py`).
 - `requirements.txt` поднимает нижнюю границу до `flet>=1.1`, потому что
   используемый entrypoint `ft.run` появился в 1.x.
 - Удалён мёртвый код: `_send_code`, `_reset_client_session`, `_pending`,
@@ -207,8 +221,8 @@ Severity: **Critical** — потеря данных/секретов, **High** 
 ## Проверка
 
 - `python -m compileall -q app tests main.py` — OK.
-- `python -m unittest discover -s tests -v` — 26 тестов, OK.
+- `python -m unittest discover -s tests -v` — 27 тестов, OK.
 - Тесты покрывают: фильтры (общий модуль), нормализацию телефона, атомарное
   хранилище и права файла, backup битого JSON, отсутствие переименования при
-  ошибке чтения, приоритет CLI/env/config, анонимный режим, SSL, параллельные
-  `patch()` конфига.
+  ошибке чтения, приоритет CLI/env/config, анонимный режим (цифровой
+  `justinfan`-ник), SSL, параллельные `patch()` конфига.

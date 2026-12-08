@@ -38,14 +38,13 @@ DEFAULT_CONFIG = {
 
 
 def _anonymous_nick() -> str:
-    str1 = "0123456789"
-    str2 = "abcdefghijklmnopqrstuvwxyz"
-    str3 = str2.upper()
-    alphabet = str1 + str2 + str3
-    ls = list(alphabet)
-    random.shuffle(ls)
-    psw = "".join(random.choice(ls) for _ in range(8))
-    return f"justinfan{psw}"
+    """Return an anonymous nick Twitch accepts.
+
+    Twitch only allows digits after the ``justinfan`` prefix; any letter makes
+    the IRC server answer ``Improperly formatted auth`` and drop the session.
+    """
+    digits = "".join(random.choice("0123456789") for _ in range(8))
+    return f"justinfan{digits}"
 
 
 def _env(name: str, default: str | None = None) -> str | None:
