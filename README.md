@@ -4,23 +4,24 @@
 
 ## Что нужно
 - Python 3.12+ (Windows: `python` или `py`).
-- Зависимости: `flet`, `telethon`.
+- Зависимости из `requirements.txt`: `flet>=1.1`, `telethon>=1.36`.
 
-Установка (Windows):
+Установка:
 ```bash
-python -m pip install flet telethon
+python -m pip install -r requirements.txt
 # если используете py:
-py -m pip install flet telethon
+py -m pip install -r requirements.txt
 ```
 
 ## Быстрый старт
-1) Откройте `config.py` и задайте:
+1) При необходимости откройте `config.py` и задайте:
 ```python
 DEFAULT_NICKNAME = "your_nickname"
 DEFAULT_CHANNEL = "channel_name"  # можно оставить как ник
 ```
 2) Запустите: `python main.py` (или `py main.py`).
-3) В окне Flet укажите ник, канал и OAuth токен Twitch. Для чтения чата через IRC Twitch сейчас требует токен со scope `chat:read`.
+3) Twitch **не подключается автоматически** — откройте вкладку «Настройки», задайте ник/канал/токен и нажмите «Подключить / Переподключить».
+4) Для чтения чата через IRC Twitch сейчас требует токен со scope `chat:read`.
 
 ## Как быстро получить Twitch токен
 Самый простой вариант:
@@ -46,7 +47,9 @@ python main.py --nick НИК --channel КАНАЛ --token oauth_token
 - `--token` — OAuth токен Twitch для чтения чата. Можно без `oauth:` префикса — добавится автоматически.
 - `--irc-host`, `--irc-port`, `--no-ssl` — кастомное подключение к IRC.
 
-Переменные среды (альтернатива аргументам): `TWITCH_NICK`, `TWITCH_CHANNEL`, `TWITCH_OAUTH_TOKEN`, `TWITCH_IRC_HOST`, `TWITCH_IRC_PORT`, `TWITCH_USE_SSL`.
+Переменные среды (альтернатива аргументам): `TWITCH_NICK`, `TWITCH_NICKNAME`, `TWITCH_CHANNEL`, `TWITCH_OAUTH_TOKEN`, `TWITCH_IRC_HOST`, `TWITCH_IRC_PORT`, `TWITCH_USE_SSL`.
+
+Приоритет значений при старте: **CLI → переменные среды → `app_config.json` → встроенные значения**. Настройки, сохранённые в UI, применяются кнопкой «Подключить / Переподключить».
 
 ## Интерфейс (вкладки)
 - **Чат** — лента сообщений, автопрокрутка, очистка.
@@ -85,6 +88,8 @@ python main.py --nick НИК --channel КАНАЛ --token oauth_token
 
 Сохранение данных:
 - Всё хранится в одном файле `accounts.json` (сессии в формате StringSession, настройки аккаунтов). После успешного входа повторно код не нужен, пока Telegram не сбросит сессию.
+- Запись атомарная (temp + `os.replace`), файлы с секретами создаются с правами `0600`. Повреждённый JSON сохраняется рядом как `*.corrupt*`, а не затирается.
+- При повторном подтверждении после запроса пароля 2FA введите пароль в поле «Пароль 2FA»: код повторно отправлять не нужно.
 
 Ограничения и подсказки:
 - Если код просрочен/неверный — придет сообщение об ошибке, запросите новый.
@@ -92,14 +97,29 @@ python main.py --nick НИК --channel КАНАЛ --token oauth_token
 - Если отправка выключена — сообщения пропускаются, но сессия сохраняется.
 
 ## Структура файлов
-- `main.py` — точка входа, запуск Twitch клиента, UI, Telegram менеджера и ретрансляции.
-- `twitch_client.py` — подключение к Twitch IRC, прием/отправка событий в шину.
-- `message_bus.py` — простая pub/sub шина между потоками.
-- `twitch_manager.py` — управление жизненным циклом Twitch клиента (старт/рестарт/стоп).
-- `ui_flet.py` — интерфейс Flet (вкладки, фильтры, Telegram форма, консоль).
-- `telegram_manager.py` — логин по номеру/коду, хранение сессий, флаг отправки, сохранение в JSON.
-- `telegram_relay.py` — подписка на чат Twitch и пересылка в включенные Telegram аккаунты.
-- `config.py` — значения по умолчанию для ника/канала/IRC.
+- `main.py` — тонкий entrypoint: `from app.main import main`.
+- `app/main.py` — сборка шины, Twitch/Telegram менеджеров, релея и UI.
+- `app/config.py` — значения по умолчанию, `Settings` и потокобезопасный `AppConfigStore`.
+- `app/bus.py` — простая pub/sub шина между потоками.
+- `app/filters.py` — общие фильтры сообщений для UI и релея.
+- `app/storage.py` — атомарное JSON-хранилище и права файлов.
+- `app/utils.py` — нормализация телефона.
+- `app/twitch/client.py` — подключение к Twitch IRC, приём событий в шину.
+- `app/twitch/manager.py` — жизненный цикл Twitch клиента (рестарт/стоп).
+- `app/telegram/manager.py` — логин по номеру/коду, сессии, флаг отправки, JSON.
+- `app/telegram/relay.py` — подписка на чат Twitch и пересылка в Telegram.
+- `app/ui/flet_app.py` — интерфейс Flet (вкладки, фильтры, формы, консоль).
+- `app/gen_session.py` — отдельный скрипт: `python -m app.gen_session`.
+- `docs/CODE_REVIEW.md` — результаты код-ревью.
+- `docs/MICROARCHITECTURE.md` — потоки, владение состоянием и инварианты.
+- `tests/` — unit-тесты на stdlib `unittest`.
+
+## Проверка
+
+```bash
+python -m compileall -q app tests main.py
+python -m unittest discover -s tests -v
+```
 
 ## Типовой сценарий
 1) Установить зависимости.

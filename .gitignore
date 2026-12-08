@@ -1,5 +1,7 @@
 __pycache__
 *.session
 *.json
+*.corrupt
+*.corrupt-*
 .venv
 .claude

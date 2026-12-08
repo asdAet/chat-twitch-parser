@@ -1,13 +1,13 @@
+import codecs
 import logging
 import socket
 import ssl
 import threading
-import time
 from datetime import datetime, timezone
 from typing import Optional
 
-from config import Settings
-from message_bus import MessageBus
+from ..bus import MessageBus
+from ..config import Settings
 
 
 class TwitchAuthError(RuntimeError):
@@ -28,21 +28,32 @@ class TwitchChatClient(threading.Thread):
         self.bus = bus
         self.stop_event = stop_event or threading.Event()
         self._sock: Optional[socket.socket] = None
+        self._sock_lock = threading.Lock()
         self._anonymous_attempt = False
+
+    def stop(self) -> None:
+        """Stop the client and unblock a pending recv/connect."""
+        self.stop_event.set()
+        self._close_socket()
 
     def run(self) -> None:
         reconnect_delay = 5
         while not self.stop_event.is_set():
             try:
                 self._connect()
+                if self.stop_event.is_set():
+                    break
                 self._listen_loop()
+                reconnect_delay = 5
             except TwitchAuthError as exc:
                 logging.warning("Twitch auth error: %s", exc)
                 self._publish_status(str(exc))
                 break
             except Exception as exc:  # pylint: disable=broad-except
                 logging.warning("Twitch client error: %s", exc)
-                time.sleep(reconnect_delay)
+                if self.stop_event.wait(reconnect_delay):
+                    break
+                reconnect_delay = min(reconnect_delay * 2, 60)
             finally:
                 self._close_socket()
 
@@ -53,20 +64,37 @@ class TwitchChatClient(threading.Thread):
             self.settings.irc_port,
             self.settings.use_ssl,
         )
+        if self.stop_event.is_set():
+            return
         token = self._format_pass_token(self.settings.oauth_token)
         self._anonymous_attempt = token is None
         raw_sock = socket.create_connection(
             (self.settings.irc_host, self.settings.irc_port), timeout=20
         )
         try:
-            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-        if self.settings.use_ssl:
-            context = ssl.create_default_context()
-            raw_sock = context.wrap_socket(raw_sock, server_hostname=self.settings.irc_host)
-        raw_sock.settimeout(8 if self._anonymous_attempt else 30)
-        self._sock = raw_sock
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            if self.settings.use_ssl:
+                context = ssl.create_default_context()
+                raw_sock = context.wrap_socket(raw_sock, server_hostname=self.settings.irc_host)
+            raw_sock.settimeout(8 if self._anonymous_attempt else 30)
+        except Exception:
+            # wrap_socket() may have failed before self._sock was assigned.
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
+        with self._sock_lock:
+            if self.stop_event.is_set():
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+                return
+            self._sock = raw_sock
 
         if token:
             self._send(f"PASS {token}")
@@ -82,19 +110,24 @@ class TwitchChatClient(threading.Thread):
 
     def _listen_loop(self) -> None:
         buffer = ""
-        assert self._sock is not None
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        max_buffer = 1024 * 1024
         while not self.stop_event.is_set():
+            with self._sock_lock:
+                sock = self._sock
+            if sock is None:
+                raise ConnectionError("Twitch IRC socket is closed")
             try:
-                data = self._sock.recv(4096)
+                data = sock.recv(4096)
             except socket.timeout:
-                if self._anonymous_attempt:
-                    raise TwitchAuthError(self._auth_error_message())
-                # Keepalive to avoid idle disconnects.
+                # Keepalive to avoid idle disconnects; anonymous mode may simply be quiet.
                 self._send("PING :keepalive")
                 continue
             if not data:
                 raise ConnectionError("Disconnected from Twitch IRC")
-            buffer += data.decode("utf-8", errors="ignore")
+            buffer += decoder.decode(data)
+            if len(buffer) > max_buffer:
+                raise ConnectionError("Twitch IRC line buffer overflow")
             while "\r\n" in buffer:
                 line, buffer = buffer.split("\r\n", 1)
                 self._handle_line(line)
@@ -104,14 +137,17 @@ class TwitchChatClient(threading.Thread):
             self._send(line.replace("PING", "PONG", 1))
             return
 
-        if "PRIVMSG" in line:
+        if " PRIVMSG " in line:
             message_payload = self._parse_privmsg(line)
             if message_payload:
                 self.bus.publish(message_payload)
             return
 
         if line.startswith(":"):
-            prefix, rest = line[1:].split(" ", 1)
+            try:
+                prefix, rest = line[1:].split(" ", 1)
+            except ValueError:
+                return
             user = prefix.split("!", 1)[0]
 
             # Parse IRC command token.
@@ -182,7 +218,6 @@ class TwitchChatClient(threading.Thread):
             is_owner = bool(
                 ("broadcaster" in badges)
                 or (room_id and user_id and room_id == user_id)
-                or user.lower() == channel_name.lower()
             )
             is_vip = "vip" in badges
             is_sub = tags.get("subscriber") == "1" or "subscriber" in badges
@@ -206,18 +241,27 @@ class TwitchChatClient(threading.Thread):
             return None
 
     def _send(self, command: str) -> None:
-        if not self._sock:
+        with self._sock_lock:
+            sock = self._sock
+        if not sock:
             raise RuntimeError("Socket is not connected.")
         data = f"{command}\r\n".encode("utf-8")
-        self._sock.sendall(data)
+        sock.sendall(data)
 
     def _close_socket(self) -> None:
-        if self._sock:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
+        with self._sock_lock:
+            sock = self._sock
             self._sock = None
+        if not sock:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
 
     @staticmethod
     def _now_iso() -> str:

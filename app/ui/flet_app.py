@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import queue
 import threading
 from collections.abc import Callable
@@ -6,10 +7,12 @@ from datetime import datetime, timezone
 
 import flet as ft
 
-from config import Settings, AppConfigStore, build_settings
-from twitch_manager import TwitchClientManager
-from telegram_manager import TelegramManager
-from telegram_relay import TelegramRelay
+from ..config import AppConfigStore, Settings, build_settings
+from ..filters import DEFAULT_FILTERS, passes_filters as message_passes_filters
+from ..telegram.manager import TelegramManager
+from ..telegram.relay import TelegramRelay
+from ..twitch.manager import TwitchClientManager
+from ..utils import normalize_phone
 
 
 def _safe_update(page: ft.Page) -> bool:
@@ -34,7 +37,7 @@ def _ensure_clipboard_service(page: ft.Page) -> tuple[ft.Clipboard, bool]:
 
 
 def _copy_to_clipboard(page: ft.Page, text: str, preview: str | None = None) -> bool:
-    """Copy text via Flet Clipboard service (compatible with Flet 0.80+)."""
+    """Copy text via Flet Clipboard service (compatible with Flet 1.x)."""
     set_clipboard = getattr(page, "set_clipboard", None)
     if callable(set_clipboard):
         try:
@@ -160,6 +163,7 @@ def run_flet_app(
 
         def clear_chat(_=None) -> None:
             messages.clear()
+            shown_history.clear()
             chat_list.controls.clear()
             _safe_update(page)
 
@@ -176,7 +180,7 @@ def run_flet_app(
                 ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, color=accent, size=28),
                 header_channel_text,
                 ft.Container(
-                    padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=4),
                     bgcolor=gray_soft,
                     border_radius=12,
                     content=ft.Row(
@@ -188,7 +192,7 @@ def run_flet_app(
                     ),
                 ),
                 # ft.Container(
-                #     padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                #     padding=ft.Padding.symmetric(horizontal=10, vertical=4),
                 #     bgcolor=gray_soft,
                 #     border_radius=12,
                 #     content=ft.Row(
@@ -215,7 +219,7 @@ def run_flet_app(
                 padding=16,
                 border_radius=16,
                 bgcolor=gray_panel,
-                border=ft.border.all(1, gray_border),
+                border=ft.Border.all(1, gray_border),
                 content=ft.Column(
                     controls=[
                         ft.Row(
@@ -231,44 +235,28 @@ def run_flet_app(
 
         # Filters tab
         alive = True
-        cfg_filters = (config_store.config.get("ui", {}) or {}).get("filters", {})
+        cfg_filters = dict(DEFAULT_FILTERS)
+        cfg_filters.update((config_store.config.get("ui", {}) or {}).get("filters", {}) or {})
 
         nick_list: list[str] = cfg_filters.get("name_list", [])
         nick_list_lower: set[str] = {n.lower() for n in nick_list}
         filters_save_timer = None
         nick_input = ft.TextField(label="Ник для списка", dense=True)
-        nick_list_view = ft.ListView(spacing=4, auto_scroll=True, expand=True)
+        nick_list_view = ft.ListView(spacing=4, auto_scroll=False, expand=True)
+
+        def current_filters() -> dict:
+            return {
+                "name_query": filter_name.value.strip(),
+                "name_list": [n.lower() for n in nick_list],
+                "only_owner": only_owner.value,
+                "only_mod": only_mod.value,
+                "only_vip": only_vip.value,
+                "only_sub": only_sub.value,
+                "hide_bots": hide_bots.value,
+            }
 
         def passes_filters(msg: dict) -> bool:
-            name_query = filter_name.value.strip().lower()
-            if name_query:
-                display = (msg.get("display") or msg.get("user", "")).lower()
-                if name_query not in display:
-                    return False
-
-            if nick_list_lower:
-                display = (msg.get("display") or msg.get("user", "")).lower()
-                if display not in nick_list_lower:
-                    return False
-
-            role_flags = []
-            if only_owner.value:
-                role_flags.append(bool(msg.get("is_owner")))
-            if only_mod.value:
-                role_flags.append(bool(msg.get("is_mod") or msg.get("is_owner")))
-            if only_vip.value:
-                role_flags.append(bool(msg.get("is_vip")))
-            if only_sub.value:
-                role_flags.append(bool(msg.get("is_sub")))
-
-            if role_flags and not any(role_flags):
-                return False
-
-            if hide_bots.value:
-                uname = (msg.get("user") or "").lower()
-                if "bot" in uname or uname.endswith("bot"):
-                    return False
-            return True
+            return message_passes_filters(msg, current_filters())
 
         def refresh_nick_list() -> None:
             rows: list[ft.Control] = []
@@ -319,8 +307,10 @@ def run_flet_app(
             push_filters()
 
         def _save_filters(payload: dict) -> None:
-            config_store.config.setdefault("ui", {}).setdefault("filters", {}).update(payload)
-            config_store.save()
+            try:
+                config_store.patch({"ui": {"filters": payload}})
+            except Exception:
+                logging.exception("Не удалось сохранить фильтры в %s", config_store.path)
 
         def _schedule_filters_save(payload: dict) -> None:
             nonlocal filters_save_timer
@@ -332,15 +322,7 @@ def run_flet_app(
             filters_save_timer.start()
 
         def push_filters() -> None:
-            filters_payload = {
-                "name_query": filter_name.value.strip(),
-                "name_list": [n.lower() for n in nick_list],
-                "only_owner": only_owner.value,
-                "only_mod": only_mod.value,
-                "only_vip": only_vip.value,
-                "only_sub": only_sub.value,
-                "hide_bots": hide_bots.value,
-            }
+            filters_payload = current_filters()
             relay.update_filters(filters_payload)
             _schedule_filters_save(filters_payload)
 
@@ -384,7 +366,7 @@ def run_flet_app(
                 padding=16,
                 border_radius=16,
                 bgcolor=gray_panel,
-                border=ft.border.all(1, gray_border),
+                border=ft.Border.all(1, gray_border),
                 content=ft.Column(
                     controls=[
                         ft.Text("Фильтрация сообщений", size=18, weight=ft.FontWeight.W_700, color=gray_text),
@@ -392,7 +374,7 @@ def run_flet_app(
                         ft.Row(
                             controls=[
                                 nick_input,
-                                ft.ElevatedButton(
+                                ft.FilledButton(
                                     content="Добавить ник",
                                     icon=ft.Icons.ADD,
                                     on_click=add_nick,
@@ -402,17 +384,17 @@ def run_flet_app(
                             spacing=10,
                         ),
                         ft.Container(
-                            height=160,
+                            expand=True,
                             bgcolor="#0f131b",
                             border_radius=12,
-                            border=ft.border.all(1, gray_border),
+                            border=ft.Border.all(1, gray_border),
                             padding=8,
                             content=nick_list_view,
                         ),
                         ft.Row(controls=[only_mod, only_owner, only_vip, only_sub, hide_bots], spacing=12),
                         ft.Row(
                             controls=[
-                                ft.ElevatedButton(
+                                ft.FilledButton(
                                     content="Сбросить фильтры",
                                     icon=ft.Icons.RESTART_ALT,
                                     on_click=reset_filters,
@@ -432,50 +414,88 @@ def run_flet_app(
                 padding=18,
                 border_radius=16,
                 bgcolor=gray_panel,
-                border=ft.border.all(1, gray_border),
+                border=ft.Border.all(1, gray_border),
                 content=ft.Column(
                     controls=[
                         ft.Text("Подключение", size=18, weight=ft.FontWeight.W_700, color=gray_text),
-                        ft.Row(controls=[nick_field, channel_field], spacing=12),
-                        ft.Row(controls=[token_field], spacing=12),
-                        ft.Row(
-                            controls=[host_field, port_field, ssl_switch],
-                            spacing=12,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ft.Container(
+                            padding=14,
+                            border_radius=12,
+                            bgcolor=gray_soft,
+                            border=ft.Border.all(1, gray_border),
+                            content=ft.Column(
+                                controls=[
+                                    ft.Text("Параметры канала", size=14, weight=ft.FontWeight.W_600, color=gray_text),
+                                    ft.Row(controls=[nick_field, channel_field], spacing=12),
+                                    ft.Row(controls=[token_field], spacing=12),
+                                ],
+                                spacing=10,
+                            ),
                         ),
-                        ft.Row(
-                            controls=[
-                                ft.ElevatedButton(
-                                    content="Подключить / Переподключить",
-                                    icon=ft.Icons.SYNC,
-                                    on_click=lambda _: _apply_settings(
-                                        manager,
-                                        config_store,
-                                        nick_field,
-                                        channel_field,
-                                        token_field,
-                                        host_field,
-                                        port_field,
-                                        ssl_switch,
-                                        console_list,
-                                        header_nick_text,
-                                        header_channel_text,
-                                        page,
+                        ft.Container(
+                            padding=14,
+                            border_radius=12,
+                            bgcolor=gray_soft,
+                            border=ft.Border.all(1, gray_border),
+                            content=ft.Column(
+                                controls=[
+                                    ft.Text("IRC-подключение", size=14, weight=ft.FontWeight.W_600, color=gray_text),
+                                    ft.Row(
+                                        controls=[host_field, port_field, ssl_switch],
+                                        spacing=12,
+                                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                                     ),
-                                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                                ),
-                                ft.ElevatedButton(
-                                    content="Отключиться",
-                                    icon=ft.Icons.POWER_SETTINGS_NEW,
-                                    on_click=lambda _: _disconnect(manager, console_list, page),
-                                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                                ),
-                                ft.Text("Задайте параметры и нажмите «Подключить».", color=gray_muted),
-                            ],
-                            spacing=12,
+                                ],
+                                spacing=10,
+                            ),
+                        ),
+                        ft.Container(
+                            padding=14,
+                            border_radius=12,
+                            bgcolor=gray_soft,
+                            border=ft.Border.all(1, gray_border),
+                            content=ft.Column(
+                                controls=[
+                                    ft.Text("Управление", size=14, weight=ft.FontWeight.W_600, color=gray_text),
+                                    ft.Row(
+                                        controls=[
+                                            ft.FilledButton(
+                                                content="Подключить / Переподключить",
+                                                icon=ft.Icons.SYNC,
+                                                on_click=lambda _: _apply_settings(
+                                                    manager,
+                                                    config_store,
+                                                    nick_field,
+                                                    channel_field,
+                                                    token_field,
+                                                    host_field,
+                                                    port_field,
+                                                    ssl_switch,
+                                                    header_nick_text,
+                                                    header_channel_text,
+                                                    page,
+                                                ),
+                                                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+                                            ),
+                                            ft.FilledButton(
+                                                content="Отключиться",
+                                                icon=ft.Icons.POWER_SETTINGS_NEW,
+                                                on_click=lambda _: _disconnect(manager, console_list, page),
+                                                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+                                            ),
+                                            ft.Text("Задайте параметры и нажмите «Подключить».", color=gray_muted),
+                                        ],
+                                        spacing=12,
+                                        wrap=True,
+                                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                    ),
+                                ],
+                                spacing=10,
+                            ),
                         ),
                     ],
                     spacing=14,
+                    scroll=ft.ScrollMode.AUTO,
                 ),
         )
 
@@ -484,7 +504,7 @@ def run_flet_app(
                 padding=16,
                 border_radius=16,
                 bgcolor=gray_panel,
-                border=ft.border.all(1, gray_border),
+                border=ft.Border.all(1, gray_border),
                 content=ft.Column(
                     controls=[
                         ft.Row(
@@ -505,6 +525,7 @@ def run_flet_app(
                 ),
         )
 
+        telegram_shared: dict = {}
         telegram_tab = _telegram_tab(
             page,
             tg_manager,
@@ -514,6 +535,7 @@ def run_flet_app(
             gray_muted,
             show_auth=True,
             show_accounts=False,
+            shared=telegram_shared,
         )
         accounts_tab = _telegram_tab(
             page,
@@ -524,6 +546,7 @@ def run_flet_app(
             gray_muted,
             show_auth=False,
             show_accounts=True,
+            shared=telegram_shared,
         )
 
         tabs = ft.Tabs(
@@ -630,12 +653,18 @@ def run_flet_app(
             if pump_task:
                 pump_task.cancel()
             manager.bus.unsubscribe(msg_queue)
-            manager.shutdown()
-            tg_manager.stop()
+            relay.stop()
+
+            # Never block the Flet event loop while shutting down Telethon/Twitch.
+            def shutdown() -> None:
+                manager.shutdown()
+                tg_manager.stop()
+
+            threading.Thread(target=shutdown, daemon=True).start()
 
         page.on_disconnect = cleanup
 
-    ft.app(target=app, view=ft.AppView.FLET_APP)
+    ft.run(app, view=ft.AppView.FLET_APP)
 
 
 async def _scroll_list_to_end(list_view: ft.ListView) -> None:
@@ -665,7 +694,15 @@ def _telegram_tab(
     muted_color: str,
     show_auth: bool = True,
     show_accounts: bool = True,
+    shared: dict | None = None,
 ) -> ft.Control:
+    # Both Telegram tabs live in the same page; share the account-refresh
+    # callbacks and title sync flag so they never show stale state.
+    shared = shared if shared is not None else {}
+    refreshers: list[Callable[[], None]] = shared.setdefault("refreshers", [])
+    title_sync_state: dict = shared.setdefault("title_sync_state", {"running": False})
+    account_save_timers: dict[str, threading.Timer] = {}
+
     def post_ui(fn: Callable[[], None]) -> None:
         try:
             page.loop.call_soon_threadsafe(fn)
@@ -681,9 +718,8 @@ def _telegram_tab(
     session_field = ft.TextField(
         label="Строка сессии (вставьте вручную)",
         dense=True,
-        multiline=True,
-        min_lines=2,
-        max_lines=3,
+        password=True,
+        can_reveal_password=True,
     )
 
     info_text = ft.Text(
@@ -694,14 +730,13 @@ def _telegram_tab(
     status_text = ft.Text("", color=muted_color, size=12)
     state_label = ft.Text("Статус: готово", color=text_color, size=13, weight=ft.FontWeight.W_600)
 
-    accounts_column = ft.Column(spacing=12, expand=True)
+    accounts_column = ft.ListView(spacing=12, expand=True)
     bulk_send_guard = {"syncing": False}
     bulk_send_switch = ft.Switch(
         label="Отправлять для всех аккаунтов",
         value=True,
         tooltip="Включает или отключает отправку сразу у всех аккаунтов",
     )
-    title_sync_state = {"running": False}
 
     def set_state(text: str, color: str | None = None) -> None:
         """Update status label in Telegram tab."""
@@ -715,16 +750,7 @@ def _telegram_tab(
 
     def normalize_phone_ui(raw: str) -> str:
         """Best-effort phone normalization for UI inputs."""
-        val = (raw or "").strip().replace(" ", "")
-        if not val:
-            return ""
-        if val.startswith("+"):
-            return val
-        if val.isdigit():
-            if len(val) == 11 and val.startswith("8"):
-                return "+7" + val[1:]
-            return "+" + val
-        return val
+        return normalize_phone(raw)
 
     def show_snack(text: str, color: str | None = None) -> None:
         def _do() -> None:
@@ -744,11 +770,12 @@ def _telegram_tab(
             try:
                 changed = tg_manager.refresh_missing_titles()
             except Exception:
+                logging.exception("Не удалось обновить заголовки Telegram-аккаунтов")
                 changed = False
             finally:
                 title_sync_state["running"] = False
             if changed:
-                refresh_accounts()
+                refresh_all_accounts()
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -761,9 +788,9 @@ def _telegram_tab(
         chat_type_local = ft.Dropdown(
             label="Тип",
             options=[
-                ft.dropdown.Option("auto", "Авто"),
-                ft.dropdown.Option("channel", "Канал / группа (-100...)"),
-                ft.dropdown.Option("user", "Пользователь / бот (@username)"),
+                ft.DropdownOption("auto", "Авто"),
+                ft.DropdownOption("channel", "Канал / группа (-100...)"),
+                ft.DropdownOption("user", "Пользователь / бот (@username)"),
             ],
             value=acc.chat_type or "auto",
             dense=True,
@@ -795,7 +822,7 @@ def _telegram_tab(
             padding=12,
             bgcolor="#181c27",
             border_radius=12,
-            border=ft.border.all(1, border_color),
+            border=ft.Border.all(1, border_color),
             content=ft.Column(
                 controls=[
                     ft.Row(
@@ -838,7 +865,7 @@ def _telegram_tab(
                 show_snack(f"Отправка {'вкл' if value else 'выкл'} для всех аккаунтов")
             except Exception as exc:  # pragma: no cover
                 show_snack(str(exc), color="#ef4444")
-            refresh_accounts()
+            refresh_all_accounts()
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -873,9 +900,19 @@ def _telegram_tab(
 
         post_ui(_render)
 
+    def refresh_all_accounts() -> None:
+        for target in list(refreshers) or [refresh_accounts]:
+            try:
+                target()
+            except Exception:
+                logging.exception("Не удалось обновить список аккаунтов")
+
+    if show_accounts and refresh_accounts not in refreshers:
+        refreshers.append(refresh_accounts)
+
     def _reset_status(text: str = "") -> None:
         status_text.value = text
-        post_ui(page.update)
+        post_ui(lambda: _safe_update(page))
 
     def _auto_save_account(
         acc,
@@ -884,33 +921,44 @@ def _telegram_tab(
         send_plain_switch,
         send_switch_local,
     ) -> None:
-        new_chat = chat_field_local.value.strip()
-        new_chat_type = chat_type_local.value or "auto"
-        new_send_plain = send_plain_switch.value
-        new_send = send_switch_local.value
+        phone = acc.phone
+        payload = {
+            "chat_id": chat_field_local.value.strip(),
+            "chat_type": chat_type_local.value or "auto",
+            "send_plain": send_plain_switch.value,
+            "send_enabled": send_switch_local.value,
+        }
 
-        def task() -> None:
+        def save() -> None:
+            account_save_timers.pop(phone, None)
             try:
-                tg_manager.update_account(
-                    phone=acc.phone,
-                    chat_id=new_chat,
-                    chat_type=new_chat_type,
-                    send_plain=new_send_plain,
-                    send_enabled=new_send,
-                )
-            except Exception:
-                pass
+                tg_manager.update_account(phone=phone, **payload)
+            except Exception as exc:  # pragma: no cover
+                logging.exception("Не удалось сохранить настройки аккаунта %s", phone)
+                show_snack(f"Не удалось сохранить аккаунт: {exc}", color="#ef4444")
 
-        threading.Thread(target=task, daemon=True).start()
+        # Debounce per-account saves: every keystroke used to rewrite accounts.json.
+        timer = account_save_timers.pop(phone, None)
+        if timer and timer.is_alive():
+            timer.cancel()
+        timer = threading.Timer(0.4, save)
+        timer.daemon = True
+        account_save_timers[phone] = timer
+        timer.start()
 
     def _delete_account(acc) -> None:
+        # Cancel a pending debounced save so it cannot resurrect/notify on a deleted account.
+        timer = account_save_timers.pop(acc.phone, None)
+        if timer and timer.is_alive():
+            timer.cancel()
+
         def task() -> None:
             try:
                 tg_manager.delete_account(acc.phone, remove_session_file=True)
                 show_snack("Аккаунт удален")
             except Exception as exc:  # pragma: no cover
                 show_snack(str(exc), color="#ef4444")
-            refresh_accounts()
+            refresh_all_accounts()
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -934,7 +982,7 @@ def _telegram_tab(
             except Exception as exc:  # pragma: no cover
                 show_snack(str(exc), color="#ef4444")
                 set_state(f"ошибка: {exc}", "#ef4444")
-            refresh_accounts()
+            refresh_all_accounts()
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -943,8 +991,8 @@ def _telegram_tab(
         phone = normalize_phone_ui(phone_field.value)
         code = code_field.value.strip()
         pwd = password_field.value.strip() or None
-        if not phone or not code:
-            show_snack("Введите телефон и код", color="#ef4444")
+        if not phone or (not code and not pwd):
+            show_snack("Введите телефон и код (или пароль 2FA)", color="#ef4444")
             return
         phone_field.value = phone
         set_state("подтверждение кода...", "#f59e0b")
@@ -960,7 +1008,7 @@ def _telegram_tab(
                     set_state("нужен 2FA пароль", "#f59e0b")
                 else:
                     set_state(f"ошибка: {exc}", "#ef4444")
-            refresh_accounts()
+            refresh_all_accounts()
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -988,7 +1036,7 @@ def _telegram_tab(
             except Exception as exc:  # pragma: no cover
                 show_snack(str(exc), color="#ef4444")
                 set_state(f"ошибка: {exc}", "#ef4444")
-            refresh_accounts()
+            refresh_all_accounts()
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -1007,7 +1055,7 @@ def _telegram_tab(
             except Exception as exc:  # pragma: no cover
                 show_snack(str(exc), color="#ef4444")
                 set_state(f"ошибка: {exc}", "#ef4444")
-            refresh_accounts()
+            refresh_all_accounts()
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -1030,9 +1078,9 @@ def _telegram_tab(
                 session_field,
                 ft.Row(
                     controls=[
-                        ft.ElevatedButton(content="Отправить код", icon=ft.Icons.SMS, on_click=request_code),
-                        ft.ElevatedButton(content="Подтвердить код", icon=ft.Icons.CHECK, on_click=confirm_code),
-                        ft.ElevatedButton(
+                        ft.FilledButton(content="Отправить код", icon=ft.Icons.SMS, on_click=request_code),
+                        ft.FilledButton(content="Подтвердить код", icon=ft.Icons.CHECK, on_click=confirm_code),
+                        ft.FilledButton(
                             content="Импорт сессии",
                             icon=ft.Icons.DOWNLOAD,
                             on_click=import_session,
@@ -1066,14 +1114,9 @@ def _telegram_tab(
                     expand=True,
                     bgcolor="#0f131b",
                     border_radius=12,
-                    border=ft.border.all(1, border_color),
+                    border=ft.Border.all(1, border_color),
                     padding=10,
-                    content=ft.Column(
-                        controls=[ft.Container(content=accounts_column, expand=True)],
-                        expand=True,
-                        spacing=0,
-                        scroll=ft.ScrollMode.ALWAYS,
-                    ),
+                    content=accounts_column,
                 ),
             ]
         )
@@ -1083,7 +1126,7 @@ def _telegram_tab(
         padding=16,
         border_radius=16,
         bgcolor=panel_color,
-        border=ft.border.all(1, border_color),
+        border=ft.Border.all(1, border_color),
         content=ft.Column(controls=content_controls, spacing=12, expand=True),
     )
 
@@ -1135,7 +1178,7 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
                 color="#f1f5f9",
                 weight=ft.FontWeight.W_400,
             ),
-            padding=ft.padding.symmetric(horizontal=2, vertical=1),
+            padding=ft.Padding.symmetric(horizontal=2, vertical=1),
             border_radius=6,
             bgcolor="#00000000",
             ink=True,
@@ -1152,7 +1195,7 @@ def _chat_row(msg: dict, page: ft.Page) -> ft.Container:
         bgcolor="#171a21",
         border_radius=10,
         padding=8,
-        border=ft.border.all(1, "#12FFFFFF"),
+        border=ft.Border.all(1, "#12FFFFFF"),
         content=ft.Column(
             controls=[
                 ft.Row(
@@ -1237,7 +1280,7 @@ def _show_copy_animation(page: ft.Page, text: str) -> None:
         shadow=ft.BoxShadow(blur_radius=10, color="#59000000", offset=ft.Offset(0, 4)),
         animate_opacity=300,
         opacity=0,
-        margin=ft.margin.symmetric(horizontal=16, vertical=8),
+        margin=ft.Margin.symmetric(horizontal=16, vertical=8),
     )
     page.overlay.append(toast)
     _safe_update(page)
@@ -1251,7 +1294,7 @@ def _show_copy_animation(page: ft.Page, text: str) -> None:
         await asyncio.sleep(0.35)
         try:
             page.overlay.remove(toast)
-        except ValueError:
+        except (ValueError, RuntimeError):
             pass
         _safe_update(page)
 
@@ -1267,7 +1310,6 @@ def _apply_settings(
     host_field: ft.TextField,
     port_field: ft.TextField,
     ssl_switch: ft.Switch,
-    console_list: ft.ListView,
     header_nick_text: ft.Text,
     header_channel_text: ft.Text,
     page: ft.Page,
@@ -1279,17 +1321,25 @@ def _apply_settings(
         _show_snackbar(page, "Порт должен быть числом", color="#ef4444")
         return
 
-    new_settings = build_settings(
-        nickname=nick_field.value.strip() or None,
-        oauth_token=token_field.value.strip() or None,
-        channel=channel_field.value.strip().lstrip("#") or None,
-        irc_host=host_field.value.strip() or None,
-        irc_port=irc_port,
-        use_ssl=ssl_switch.value,
-    )
+    raw_nick = nick_field.value.strip()
+    try:
+        new_settings = build_settings(
+            nickname=nick_field.value.strip() or None,
+            oauth_token=token_field.value.strip() or None,
+            channel=channel_field.value.strip().lstrip("#") or None,
+            irc_host=host_field.value.strip() or None,
+            irc_port=irc_port,
+            use_ssl=ssl_switch.value,
+        )
+    except ValueError as exc:
+        _show_snackbar(page, str(exc), color="#ef4444")
+        return
+    # Never persist the generated justinfan nickname: it would break a later
+    # authenticated login when the field is sent as NICK together with the token.
+    stored_nick = "" if raw_nick.startswith("justinfan") else raw_nick
 
-    # Reflect normalized values (e.g., generated justinfan nick for anonymous mode).
-    nick_field.value = new_settings.nickname
+    # Reflect normalized values (e.g., resolved SSL mode and channel).
+    nick_field.value = stored_nick
     channel_field.value = new_settings.channel
     token_field.value = "" if new_settings.oauth_token == "SCHMOOPIIE" else new_settings.oauth_token
     host_field.value = new_settings.irc_host
@@ -1302,30 +1352,38 @@ def _apply_settings(
         manager.restart(new_settings)
 
     threading.Thread(target=do_restart, daemon=True).start()
-    console_list.controls.append(_status_row(f"Переподключение к #{new_settings.channel}..."))
-    console_list.auto_scroll = True
     _show_snackbar(page, "Параметры применены, идёт подключение")
     _safe_update(page)
     # Persist Twitch settings to config
-    config_store.config.setdefault("twitch", {}).update(
-        {
-            "nickname": new_settings.nickname,
-            "channel": new_settings.channel,
-            "token": new_settings.oauth_token if new_settings.oauth_token != "SCHMOOPIIE" else "",
-            "irc_host": new_settings.irc_host,
-            "irc_port": new_settings.irc_port,
-            "use_ssl": new_settings.use_ssl,
-        }
-    )
-    config_store.save()
+    try:
+        config_store.patch(
+            {
+                "twitch": {
+                    "nickname": stored_nick or "your_nickname",
+                    "channel": new_settings.channel,
+                    "token": new_settings.oauth_token if new_settings.oauth_token != "SCHMOOPIIE" else "",
+                    "irc_host": new_settings.irc_host,
+                    "irc_port": new_settings.irc_port,
+                    "use_ssl": new_settings.use_ssl,
+                }
+            }
+        )
+    except Exception:
+        logging.exception("Не удалось сохранить настройки Twitch")
 
 
 def _disconnect(manager: TwitchClientManager, console_list: ft.ListView, page: ft.Page) -> None:
-    def task() -> None:
-        manager.shutdown()
+    def update_ui() -> None:
         console_list.controls.append(_status_row("Отключено от Twitch"))
         console_list.auto_scroll = True
-        _show_snackbar(page, "Отключено")
         _safe_update(page)
+
+    def task() -> None:
+        manager.shutdown()
+        try:
+            page.loop.call_soon_threadsafe(update_ui)
+        except Exception:
+            pass
+        _show_snackbar(page, "Отключено")
 
     threading.Thread(target=task, daemon=True).start()

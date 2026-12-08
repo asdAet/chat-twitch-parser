@@ -2,8 +2,9 @@ import asyncio
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-import json
-import os
+
+from .storage import load_json, save_json_atomic
+from .utils import normalize_phone
 
 # Путь до файла аккаунтов
 STATE_FILE = "accounts.json"
@@ -25,48 +26,31 @@ async def main() -> None:
 
 def _persist_account(session_str: str) -> None:
     """Сохранить/обновить запись в accounts.json автоматически."""
-    os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
-    data = {"accounts": []}
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            data = {"accounts": []}
-    if not isinstance(data, dict) or "accounts" not in data:
+    data = load_json(STATE_FILE, {"accounts": []})
+    if not isinstance(data, dict) or not isinstance(data.get("accounts"), list):
         data = {"accounts": []}
 
-    def norm_phone(val: str) -> str:
-        raw = (val or "").strip().replace(" ", "")
-        if raw.startswith("+"):
-            return raw
-        digits = "".join(ch for ch in raw if ch.isdigit())
-        return f"+{digits}" if digits else raw
-
-    phone_norm = norm_phone(phone)
+    phone_norm = normalize_phone(phone)
+    if not phone_norm:
+        raise ValueError("Укажите телефон в формате +7999...")
 
     # Обновляем/добавляем запись по номеру.
-    updated = False
     for acc in data["accounts"]:
-        if norm_phone(acc.get("phone", "")) == phone_norm:
+        if not isinstance(acc, dict):
+            continue
+        if normalize_phone(acc.get("phone", "")) == phone_norm:
             acc.update(
                 {
                     "phone": phone_norm,
                     "api_id": api_id,
                     "api_hash": api_hash,
-                    "chat_id": acc.get("chat_id", ""),
-                    "chat_type": acc.get("chat_type", "auto"),
-                    "send_enabled": acc.get("send_enabled", True),
-                    "send_plain": acc.get("send_plain", False),
                     "is_authorized": True,
-                    "title": acc.get("title"),
+                    "awaiting_password": False,
                     "session_string": session_str,
                 }
             )
-            updated = True
             break
-
-    if not updated:
+    else:
         data["accounts"].append(
             {
                 "phone": phone_norm,
@@ -77,13 +61,14 @@ def _persist_account(session_str: str) -> None:
                 "send_enabled": True,
                 "send_plain": False,
                 "is_authorized": True,
+                "awaiting_password": False,
                 "title": None,
+                "phone_code_hash": None,
                 "session_string": session_str,
             }
         )
 
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    save_json_atomic(STATE_FILE, data)
     print(f"\nСессия сохранена в {STATE_FILE} для телефона {phone_norm}")
 
 
